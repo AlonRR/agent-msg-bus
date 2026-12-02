@@ -392,8 +392,8 @@ async function logFolder($: EngineInterface): Promise<string | undefined> {
     }
   }
   const bare = (path: string) => path.replace(/[\\/]+$/, '')
-  const data = await set(() => $.env.get('CLAUDE_PLUGIN_DATA'))
-  if (data !== undefined) return bare(data)
+  // Never the engine's own plugin data folder: removing the marketplace (how the mod is reinstalled)
+  // clears it, and a reader could not name it without asking the engine.
   const home = (await set(() => $.env.get('USERPROFILE'))) ?? (await set(() => $.env.get('HOME')))
   const config = (await set(() => $.env.get('CLAUDE_CONFIG_DIR'))) ?? (home === undefined ? undefined : `${bare(home)}/.claude`)
   return config === undefined ? undefined : `${bare(config)}/plugins/data/${PLUGIN}`

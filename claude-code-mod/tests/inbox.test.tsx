@@ -64,7 +64,7 @@ function header(n: number, extra: Partial<Header> = {}): Header {
 }
 
 /** `stored` seeds the mod's store, as earlier sessions on the machine left it. */
-function world(on: On, stored: Record<string, unknown> = {}, env: Record<string, string> = { CLAUDE_PLUGIN_DATA: 'C:\\P\\data' }): World {
+function world(on: On, stored: Record<string, unknown> = {}, env: Record<string, string> = { CLAUDE_CONFIG_DIR: 'C:\\P' }): World {
   const w: World = {
     whoami: JSON.stringify(ME),
     whoamiFails: '',
@@ -891,8 +891,8 @@ describe('watch mode', () => {
 describe('waking a warm session', () => {
   const SID = '0123abcd-0000-0000-0000-000000000000'
   const MIN = 60_000
-  const LOG = 'C:/P/data/warm-wakes.jsonl'
-  const ENV = { CLAUDE_PLUGIN_DATA: 'C:/P/data' }
+  const LOG = 'C:/P/plugins/data/agent-msg-bus-inbox/warm-wakes.jsonl'
+  const ENV = { CLAUDE_CONFIG_DIR: 'C:/P' }
   const fyi = (n: number, extra: Partial<Header> = {}) => header(n, { from: 'machine-b/other', ...extra })
   const request = (n: number, extra: Partial<Header> = {}) => header(n, { kind: 'request', from: 'machine-b/other', ...extra })
   const turnOver = ($: Engine) => $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'turn-1', reason: 'answer' })
@@ -1177,6 +1177,16 @@ describe('waking a warm session', () => {
     w.waiting = [fyi(1)]
     await w.clock.advance(MIN)
     expect(w.prompts.length).toBe(1)
+  })
+
+  // One path per machine that a reader can name without asking the engine, and that survives a
+  // reinstall: removing the marketplace clears the engine's own plugin data folder.
+  test('where the log goes: the config folder, even when CLAUDE_PLUGIN_DATA is set', async ($, on) => {
+    const w = world(on, {}, { CLAUDE_PLUGIN_DATA: 'C:/engine/data', CLAUDE_CONFIG_DIR: 'C:/cfg' })
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect([...w.files.keys()]).toEqual(['C:/cfg/plugins/data/agent-msg-bus-inbox/warm-wakes.jsonl'])
   })
 
   test('where the log goes: no plugin data folder, so the config folder', async ($, on) => {

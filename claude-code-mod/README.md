@@ -144,17 +144,14 @@ field tells the sessions apart. JSON Lines, one object per line:
 turn ended (one decimal), `kinds` the count per kind in the wake (keys sorted), `count` the total.
 Keys are only ever added to, with `v` raised if a meaning changes.
 
-Where the file is: the folder named by the `CLAUDE_PLUGIN_DATA` environment variable, if the
-engine gives the hooks module one; otherwise `plugins/data/agent-msg-bus-inbox/` under the Claude
-Code configuration folder (`CLAUDE_CONFIG_DIR`, else `.claude` under the user's home folder,
-`USERPROFILE` or `HOME`). If no folder can be named, nothing is logged. The plugin API has no
-append, so each line is written by reading the file and writing it back whole; the file keeps the
-last 1000 lines. Two sessions logging in the same moment may lose a line. The two folder rules are
-inferred from the plugin API and the layout of the configuration folder, not run live: whether the
-engine hands a hooks module `CLAUDE_PLUGIN_DATA` is unchecked, and an installed plugin's own folder
-under `plugins/data/` is named after the plugin and its marketplace, which the fallback does not try
-to reproduce. A log that cannot be
-written is skipped quietly: the wake still happens.
+Where the file is, one per machine: `plugins/data/agent-msg-bus-inbox/warm-wakes.jsonl` under the
+Claude Code configuration folder (`CLAUDE_CONFIG_DIR`, else `.claude` under the user's home folder,
+`USERPROFILE` or `HOME`). It is deliberately not the engine's own data folder for the installed
+plugin: removing the marketplace, which is how the mod is reinstalled, clears that folder, and a
+reader would have to ask the engine for its name. If no folder can be named, nothing is logged.
+The plugin API has no append, so each line is written by reading the file and writing it back
+whole; the file keeps the last 1000 lines. Two sessions logging in the same moment may lose a
+line. A log that cannot be written is skipped quietly: the wake still happens.
 
 ⚠️ **`watch` mode subscribes the session's address.** That is a real change in how the session sits
 on the bus. The session shows as live in `peers`. A second session in the same repo binds its own
@@ -200,7 +197,7 @@ session only: `claude --plugin-dir <path to the clone>/claude-code-mod`.
 ## What has been checked
 
 - `claude plugin validate`: passes.
-- `claude plugin test` (0.4.0): 86 tests, against a stand-in for the CLI. The 26 added in 0.4.0 cover
+- `claude plugin test` (0.4.0): 87 tests, against a stand-in for the CLI. The 27 added in 0.4.0 cover
   the warm window, the 10-minute limit and its timer, "Re" subjects, once-only wakes across a restart,
   non-interactive runs, the pointer-only text (marker strings in subject, body and sender) and the
   log; 20 of the first 84 failed on 0.3.2 (the 3 old wake tests changed to the pointer text among them).
