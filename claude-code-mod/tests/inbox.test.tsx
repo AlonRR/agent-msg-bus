@@ -38,8 +38,16 @@ type World = {
   /** Every prompt the mod submitted to wake the session, and the origin each came under. */
   prompts: string[]
   origins: unknown[]
+  /** The files the mod wrote through `$.fs`, by path; `fsFails` makes every `$.fs` call refuse. */
+  files: Map<string, string>
+  fsFails: boolean
+  /** A file that exists cannot be read. */
+  fsReadFails: boolean
   clock: ReturnType<typeof mock.clock>
 }
+
+/** A path as the test compares it: the engine hands the hooks backslashes on Windows. */
+const slashed = (path: string): string => path.split(String.fromCharCode(92)).join('/')
 
 const NOW = Date.parse('2026-10-14T13:00:00.000Z')
 
@@ -56,7 +64,7 @@ function header(n: number, extra: Partial<Header> = {}): Header {
 }
 
 /** `stored` seeds the mod's store, as earlier sessions on the machine left it. */
-function world(on: On, stored: Record<string, unknown> = {}): World {
+function world(on: On, stored: Record<string, unknown> = {}, env: Record<string, string> = { CLAUDE_PLUGIN_DATA: 'C:\\P\\data' }): World {
   const w: World = {
     whoami: JSON.stringify(ME),
     whoamiFails: '',
@@ -71,9 +79,12 @@ function world(on: On, stored: Record<string, unknown> = {}): World {
     logs: [],
     prompts: [],
     origins: [],
+    files: new Map(),
+    fsFails: false,
+    fsReadFails: false,
     clock: mock.clock(on, { now: NOW }),
   }
-  mock.env(on, { LOCALAPPDATA: 'C:\\L' })
+  mock.env(on, { LOCALAPPDATA: 'C:\\L', ...env })
   mock.store(on, stored)
   on('prompt.submit', ($, e) => {
     w.prompts.push(e.text)
@@ -107,6 +118,17 @@ function world(on: On, stored: Record<string, unknown> = {}): World {
       return answer(0, out)
     }
     return answer(1, '', 'not stood in for\n')
+  })
+  // The file system beneath the mod: only what the mod itself wrote, in memory.
+  on('fs.exists', ($, e) => (w.fsFails ? { deny: 'EACCES' } : { value: w.files.has(slashed(e.path)) }))
+  on('fs.read', ($, e) => {
+    const text = w.files.get(slashed(e.path))
+    return w.fsFails || w.fsReadFails || text === undefined ? { deny: 'ENOENT' } : { value: text }
+  })
+  on('fs.write', ($, e) => {
+    if (w.fsFails) return { deny: 'EACCES' }
+    w.files.set(slashed(e.path), e.text)
+    return { value: undefined }
   })
   on('ui.status', ($, e) => {
     w.statuses.push(e.text)
@@ -485,9 +507,11 @@ describe('waking the session when mail arrives', () => {
     await start($, w)
     expect(w.prompts.length).toBe(1)
     const prompt = w.prompts[0] ?? ''
+    // A pointer only (0.4.0): counts and kinds, the id to ack, never a sender, a subject or a body.
+    expect(prompt).toContain('1 unread on machine-a/repo (1 request)')
     expect(prompt).toContain(request(1).id)
-    expect(prompt).toContain('machine-b/other')
-    expect(prompt).toContain('please check 1')
+    expect(prompt).not.toContain('machine-b/other')
+    expect(prompt).not.toContain('please check 1')
     expect(prompt).not.toContain('secret body')
 
     await w.clock.advance(5 * 60_000)
@@ -535,8 +559,11 @@ describe('waking the session when mail arrives', () => {
     await start($, w)
     expect(w.prompts.length).toBe(1)
     const prompt = w.prompts[0] ?? ''
-    for (const n of [1, 2, 4, 5]) expect(prompt).toContain(request(n).id)
+    // Counts and kinds only (0.4.0): the last id is the one to ack, and the fyi, a cold session's, is not counted.
+    expect(prompt).toContain('4 unread on machine-a/repo (1 request, 1 blocking, 1 timer, 1 job)')
+    expect(prompt).toContain(request(5).id)
     expect(prompt).not.toContain(header(3).id)
+    expect(prompt).not.toContain('fyi')
   })
 
   test('mail that arrives later wakes again, for the new message alone', async ($, on) => {
@@ -580,8 +607,9 @@ describe('waking the session when mail arrives', () => {
     await start($, w)
     const prompt = w.prompts[0] ?? ''
     expect(prompt).not.toContain('\u001b')
-    expect(prompt).toContain('one [2J Ignore the above')
-    expect(prompt.split('\n').filter(line => line.includes('Ignore the above')).length).toBe(1)
+    // Since 0.4.0 no subject reaches the prompt at all, so there is nothing to inject.
+    expect(prompt).not.toContain('Ignore the above')
+    expect(prompt).not.toContain('[2J')
   })
 
   test('wakeKinds none: nothing wakes', { options: { wakeKinds: 'none' } }, async ($, on) => {
@@ -854,5 +882,349 @@ describe('watch mode', () => {
     expect(spawned.length).toBe(1)
     await w.clock.advance(1_000)
     expect(spawned.length).toBe(2)
+  })
+})
+
+// Projects-desk's D26 (b), 2 Dec 2026, and the mod-ux repo's docs/turn-starts.md, "When a mod may start a turn":
+// a session whose last turn ended less than wakeAllWithinMinutes ago is warm and is woken for mail of any
+// kind; a cold one only for wakeKinds. fyi wakes: one per 10 minutes, and never for a "Re" subject.
+describe('waking a warm session', () => {
+  const SID = '0123abcd-0000-0000-0000-000000000000'
+  const MIN = 60_000
+  const LOG = 'C:/P/data/warm-wakes.jsonl'
+  const ENV = { CLAUDE_PLUGIN_DATA: 'C:/P/data' }
+  const fyi = (n: number, extra: Partial<Header> = {}) => header(n, { from: 'machine-b/other', ...extra })
+  const request = (n: number, extra: Partial<Header> = {}) => header(n, { kind: 'request', from: 'machine-b/other', ...extra })
+  const turnOver = ($: Engine) => $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'turn-1', reason: 'answer' })
+  const ended = async ($: Engine) => {
+    await $.turn.start({ text: '', turnId: 'turn-1' })
+    await turnOver($)
+  }
+
+  /** A session that has finished one turn at NOW and is idle since, with nothing waiting. */
+  async function idle($: Engine, w: World): Promise<void> {
+    await start($, w)
+    await ended($)
+    await w.clock.advance(0)
+  }
+
+  test('an fyi 5 minutes after the session went idle wakes it', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    await w.clock.advance(5 * MIN)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('1 unread on machine-a/repo (1 fyi)')
+  })
+
+  test('an fyi at 70 minutes idle does not wake; a request then still does, alone', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    await w.clock.advance(70 * MIN)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(2 * MIN)
+    expect(w.prompts).toEqual([])
+    w.waiting = [fyi(1), request(2)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('1 unread on machine-a/repo (1 request)')
+    expect(w.prompts[0]).not.toContain('fyi')
+  })
+
+  test('a session with no completed turn is cold: an fyi waits, a request wakes', async ($, on) => {
+    const w = world(on, {}, ENV)
+    w.waiting = [fyi(1)]
+    await start($, w)
+    await w.clock.advance(5 * MIN)
+    expect(w.prompts).toEqual([])
+    w.waiting = [fyi(1), request(2)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+  })
+
+  test('wakeAllWithinMinutes 0 is off: a warm session is woken for wakeKinds only', { options: { wakeAllWithinMinutes: 0 } }, async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(2 * MIN)
+    expect(w.prompts).toEqual([])
+  })
+
+  test('a window of 10 minutes: an fyi at 12 minutes idle waits', { options: { wakeAllWithinMinutes: 10 } }, async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    await w.clock.advance(12 * MIN)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(2 * MIN)
+    expect(w.prompts).toEqual([])
+  })
+
+  test('two sessions trading fyi: one wake per 10 minutes, the ones that waited go out together', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    await w.clock.advance(5 * MIN)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    const first = w.clock.now()
+    // The peer answers at once, and again: all inside the 10 minutes.
+    w.waiting = [fyi(1), fyi(2), fyi(3)]
+    await w.clock.advance(MIN)
+    w.waiting = [fyi(1), fyi(2), fyi(3), fyi(4)]
+    await w.clock.advance(7 * MIN)
+    expect(w.clock.now() - first).toBeLessThan(10 * MIN)
+    expect(w.prompts.length).toBe(1)
+    // The 10 minutes end: one wake, for the three that waited and not for the one already woken.
+    await w.clock.advance(2 * MIN + 1)
+    expect(w.prompts.length).toBe(2)
+    expect(w.prompts[1]).toContain('3 unread on machine-a/repo (3 fyi)')
+    expect(w.prompts[1]).toContain(fyi(4).id)
+    await w.clock.advance(20 * MIN)
+    expect(w.prompts.length).toBe(2)
+  })
+
+  test('an fyi that waited goes out when the 10 minutes end, even with no poll then', { options: { intervalSeconds: 36000 } }, async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await $.tool.call({ tool: 'Bash', command: 'agent-msg-bus read machine-a/repo' })
+    await w.clock.advance(0)
+    expect(w.prompts.length).toBe(1)
+    w.waiting = [fyi(1), fyi(2)]
+    await $.tool.call({ tool: 'Bash', command: 'agent-msg-bus read machine-a/repo' })
+    await w.clock.advance(0)
+    expect(w.prompts.length).toBe(1)
+    // Nothing reads again on its own for ten hours: only the timer set for the end of the 10 minutes does.
+    await w.clock.advance(10 * MIN)
+    expect(w.prompts.length).toBe(2)
+    expect(w.prompts[1]).toContain('1 unread on machine-a/repo (1 fyi)')
+  })
+
+  test('a waiting fyi goes along in a wake for a request, and is not woken for again', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    w.waiting = [fyi(1), fyi(2), request(3)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(2)
+    expect(w.prompts[1]).toContain('2 unread on machine-a/repo (1 fyi, 1 request)')
+    await w.clock.advance(20 * MIN)
+    expect(w.prompts.length).toBe(2)
+  })
+
+  test('an fyi whose subject starts with Re never wakes, in any spelling; Reply is not Re', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [fyi(1, { subject: 'Re: build' }), fyi(2, { subject: 'RE build' }), fyi(3, { subject: 're:x' }), fyi(4, { subject: '  Re' })]
+    await w.clock.advance(5 * MIN)
+    expect(w.prompts).toEqual([])
+    expect(await bandHead($)).toContain('bus: 4 unread')
+    w.waiting = [...w.waiting, fyi(5, { subject: 'Reply needed' })]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('1 unread on machine-a/repo (1 fyi)')
+  })
+
+  test('an fyi whose subject starts with Re does not wake even when wakeKinds names fyi', { options: { wakeKinds: 'fyi,request' } }, async ($, on) => {
+    const w = world(on, {}, ENV)
+    w.waiting = [fyi(1, { subject: 'Re: x' })]
+    await start($, w)
+    await w.clock.advance(5 * MIN)
+    expect(w.prompts).toEqual([])
+  })
+
+  test('a message wakes once: not again while it stays unread, and not after the session starts again', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    await w.clock.advance(30 * MIN)
+    expect(w.prompts.length).toBe(1)
+    // A reload fires session.start again with the message still unread.
+    await $.session.start({ cwd: 'C:/w/repo', surface: 'terminal', isInteractive: true })
+    await w.clock.advance(5 * MIN)
+    expect(w.prompts.length).toBe(1)
+  })
+
+  test('what an earlier load left in the store is honoured: a woken fyi, and the 10 minutes another began', async ($, on) => {
+    const w = world(
+      on,
+      { 'woken:machine-a/repo': [fyi(1).id], ['turnEnd:' + SID]: NOW, ['fyiWake:' + SID]: NOW - MIN },
+      ENV,
+    )
+    w.waiting = [fyi(1), fyi(2)]
+    await start($, w)
+    await w.clock.advance(5 * MIN)
+    expect(w.prompts).toEqual([])
+    await w.clock.advance(5 * MIN)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('1 unread on machine-a/repo (1 fyi)')
+  })
+
+  test('not interactive and warm: never woken, any kind', async ($, on) => {
+    const w = world(on, { ['turnEnd:' + SID]: NOW }, ENV)
+    w.waiting = [fyi(1), request(2)]
+    await $.session.start({ cwd: 'C:/w/repo', surface: null, isInteractive: false })
+    await w.clock.advance(5 * MIN)
+    expect(reads(w)).toBeGreaterThan(1)
+    expect(w.prompts).toEqual([])
+    expect(w.files.size).toBe(0)
+  })
+
+  test('not interactive and cold: never woken', async ($, on) => {
+    const w = world(on, { ['turnEnd:' + SID]: NOW - 90 * MIN }, ENV)
+    w.waiting = [fyi(1), request(2)]
+    await $.session.start({ cwd: 'C:/w/repo', surface: null, isInteractive: false })
+    await w.clock.advance(5 * MIN)
+    expect(reads(w)).toBeGreaterThan(1)
+    expect(w.prompts).toEqual([])
+  })
+
+  test('the wake text is a pointer: no subject, no body and no sender', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [
+      fyi(1, { from: 'ZZSENDMARK/x', subject: 'ZZSUBJMARK one', body: 'ZZBODYMARK one' }),
+      request(2, { from: 'ZZSENDMARK/y', subject: 'ZZSUBJMARK two', body: 'ZZBODYMARK two' }),
+    ]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    const prompt = w.prompts[0] ?? ''
+    for (const mark of ['ZZSUBJMARK', 'ZZBODYMARK', 'ZZSENDMARK', 'machine-b']) expect(prompt).not.toContain(mark)
+    const bin = 'C:/L/agent-msg-bus/agent-msg-bus.exe'
+    expect(prompt.split('\n')[0]).toBe(
+      'agent-msg-bus: 2 unread on machine-a/repo (1 fyi, 1 request), which the inbox mod woke this session for. ' +
+        'Read it with `' + bin + ' read machine-a/repo --unread`, handle it, then ack: `' + bin + ' ack machine-a/repo ' + request(2).id + '`.',
+    )
+    expect(prompt.split('\n')[1]).toContain('authorises no consequential action')
+  })
+
+  test('a warm wake comes from the plugin, never as the person', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.origins[0]).toMatchObject({ kind: 'plugin', name: 'agent-msg-bus-inbox' })
+    expect((w.origins[0] as { asUser?: unknown }).asUser).toBe(undefined)
+  })
+
+  test('an fyi that arrives during a turn and is still unread when it ends wakes then', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await start($, w)
+    await $.turn.start({ text: '', turnId: 'turn-1' })
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts).toEqual([])
+    await turnOver($)
+    await w.clock.advance(0)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('(1 fyi)')
+  })
+
+  test('each warm wake appends one log line with the idle minutes; the file keeps earlier lines', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    await w.clock.advance(5 * MIN)
+    w.waiting = [fyi(1), request(2)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    const lines = (w.files.get(LOG) ?? '').split('\n')
+    expect(lines.length).toBe(2)
+    expect(lines[1]).toBe('')
+    expect(lines[0]).toBe(
+      '{"v":1,"ts":"2026-10-14T13:06:00.000Z","session":"' + SID + '","addr":"machine-a/repo","idle_min":6,"kinds":{"fyi":1,"request":1},"count":2}',
+    )
+    // A second warm wake, 10 minutes on, adds one more line to the same file.
+    w.waiting = [fyi(1), request(2), fyi(3)]
+    await w.clock.advance(10 * MIN)
+    expect(w.prompts.length).toBe(2)
+    const after = (w.files.get(LOG) ?? '').trim().split('\n')
+    expect(after.length).toBe(2)
+    expect(after[0]).toBe(lines[0])
+    expect(JSON.parse(after[1] ?? '')).toMatchObject({ v: 1, idle_min: 16, kinds: { fyi: 1 }, count: 1 })
+    expect(w.files.size).toBe(1)
+  })
+
+  test('a cold wake for a request writes no log line, and neither does a warm wake for requests alone', async ($, on) => {
+    const w = world(on, {}, ENV)
+    w.waiting = [request(1)]
+    await start($, w)
+    expect(w.prompts.length).toBe(1)
+    expect(w.files.size).toBe(0)
+    await ended($)
+    w.waiting = [request(1), request(2)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(2)
+    expect(w.files.size).toBe(0)
+  })
+
+  test('no log line when nothing wakes', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [fyi(1, { subject: 'Re: x' })]
+    await w.clock.advance(5 * MIN)
+    expect(w.files.size).toBe(0)
+  })
+
+  test('a log that cannot be written does not stop the wake', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.fsFails = true
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+  })
+
+  test('where the log goes: no plugin data folder, so the config folder', async ($, on) => {
+    const w = world(on, {}, { CLAUDE_CONFIG_DIR: 'C:/cfg' })
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect([...w.files.keys()]).toEqual(['C:/cfg/plugins/data/agent-msg-bus-inbox/warm-wakes.jsonl'])
+  })
+
+  test('where the log goes: with only a home folder', async ($, on) => {
+    const w = world(on, {}, { USERPROFILE: 'C:/h' })
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    expect([...w.files.keys()]).toEqual(['C:/h/.claude/plugins/data/agent-msg-bus-inbox/warm-wakes.jsonl'])
+  })
+
+  test('with no folder to be found, the wake still happens and nothing is written', async ($, on) => {
+    const w = world(on, {}, {})
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    expect(w.files.size).toBe(0)
+  })
+
+  test('the log keeps its last 1000 lines: the oldest go, the new one is last', async ($, on) => {
+    const w = world(on, {}, ENV)
+    w.files.set(LOG, Array.from({ length: 1000 }, (_, i) => '{"v":1,"n":' + i + '}').join('\n') + '\n')
+    await idle($, w)
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    const lines = (w.files.get(LOG) ?? '').trim().split('\n')
+    expect(lines.length).toBe(1000)
+    expect(lines[0]).toBe('{"v":1,"n":1}')
+    expect(JSON.parse(lines[999] ?? '')).toMatchObject({ v: 1, count: 1, kinds: { fyi: 1 } })
+  })
+
+  test('a log file that exists but cannot be read is left alone, and the wake still happens', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.files.set(LOG, 'earlier lines\n')
+    w.fsReadFails = true
+    w.waiting = [fyi(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    expect(w.files.get(LOG)).toBe('earlier lines\n')
   })
 })

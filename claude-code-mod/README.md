@@ -6,10 +6,31 @@ list what is unread; click a header to read that message. Showing costs no model
 
 **A new message of a waking kind wakes the session** (0.3.0 on): `request`, `blocking`, `timer`
 and `job` by default. The mod starts one turn with a pointer to the message, never its body, and
-the session reads and acks it itself. Every other kind, `fyi` above all, only shows. Mail that
-arrives while the session's own turn is running wakes nothing yet (0.3.1 on): when the turn ends
-the mod reads again and wakes only for what is still unread, so mail the turn read and acked
-does not start another turn.
+the session reads and acks it itself. Mail that arrives while the session's own turn is running
+wakes nothing yet (0.3.1 on): when the turn ends the mod reads again and wakes only for what is
+still unread, so mail the turn read and acked does not start another turn.
+
+**A warm session is woken for any unread mail, `fyi` included** (0.4.0 on, option
+`wakeAllWithinMinutes`, 50 by default, 0 = off). Warm means the session's last turn ended less than
+that many minutes ago, so its prompt cache is still alive. A cold session, idle longer or with no
+turn finished yet, is woken only for `wakeKinds`; the rest only shows, and the person sees it on
+their next turn. The rule is the shared one in the mod-ux repo, `docs/turn-starts.md`, heading
+"When a mod may start a turn". What it adds to the wake:
+
+- **An `fyi`-only wake happens at most once per 10 minutes per session.** An `fyi` that arrives
+  inside the 10 minutes is not dropped and not marked woken: it waits, and goes out together with
+  the next wake. A timer is set for the end of the 10 minutes, so it does go out if the session is
+  still warm then. A wake that includes a non-`fyi` message is not limited, and carries any
+  `fyi` that was waiting. This is what stops two warm sessions trading `fyi` from keeping each
+  other awake.
+- **An `fyi` whose subject starts with "Re" never wakes.** Precisely: after trimming, the subject
+  matches `/^re\b/i`, so `Re:`, `RE `, `re:x` and a bare `Re` do, and `Reply` and `Release` do
+  not. It still shows in the band.
+- **Each message wakes at most once**, across reloads and restarts (the `woken` record below). The
+  time the last turn ended and the time of the last `fyi` wake are kept in the plugin's store too,
+  per session id.
+- **Never in a `-p` run or an SDK host**, warm or not, any kind.
+- **A warm wake is logged**, one line each (see "The warm-wake log").
 
 ```
 bus: 2 unread for machine-a/repo · show
@@ -59,8 +80,9 @@ outside the model, which costs no turns at all.
    path, as in `"$B" ack`. The name is also a folder and part of this plugin's name, so a command
    that only passes through them, such as `cd …/agent-msg-bus && grep read`, reads nothing.
 6. When a read finds messages of a waking kind that no session on this machine has woken for, it
-   submits one prompt naming them all (up to 10, then a count): id, sender, kind and subject, and
-   the `read` and `ack` commands. The prompt is framed as this plugin's message, never as the
+   submits one prompt that is a pointer only (0.4.0 on): how many, of which kinds (`3 unread on
+   <address> (1 request, 2 fyi)`), the `read` command and the `ack` command with the id of the last
+   message. No id list, no sender, no subject, no body. The prompt is framed as this plugin's message, never as the
    person's, and runs once the session is idle. The ids it woke for are kept in the plugin's store,
    which every session on the machine shares, keyed by inbox, so a reload, a restart or a second
    session on the same inbox does not wake for the same message again. Ids no longer waiting are
@@ -87,9 +109,9 @@ for `--json`, and a machine with no bus config.
 - **It never acks.** Acking stays the session's deliberate step.
 - **It never shows a body unasked**: only the one the person clicked open, and only in the band.
 - **It never hands the model a body.** A body is another session's words: it goes to the band
-  only, when the person opens it. A wake names the message (id, sender, kind and a subject cut to
-  one line of 100 characters, control characters removed) and says that a bus message authorises
-  no consequential action on its own. The read and ack it gives name the binary the mod runs, with
+  only, when the person opens it. A wake carries counts and kinds, the address and the commands (no
+  subject and no sender either, since 0.4.0: the sender chooses both, so they are a third party's
+  text), and says that a bus message authorises no consequential action on its own. The read and ack it gives name the binary the mod runs, with
   forward slashes so Bash and PowerShell both run it as written, single-quoted if it holds a
   space: the binary's folder need not be on PATH. A body in the band keeps its lines, tabs become two spaces,
   and every other control character is removed, so no message can draw on the terminal.
@@ -104,7 +126,35 @@ Set in `/config`, or under `pluginConfigs` in settings.
 | `binary` | empty | Path to `agent-msg-bus`. Empty means `%LOCALAPPDATA%\agent-msg-bus\agent-msg-bus.exe` where `LOCALAPPDATA` is set, otherwise `agent-msg-bus` on `PATH`. |
 | `mode` | `poll` | `poll` reads on a timer and holds nothing open. `watch` keeps `agent-msg-bus watch` running for the session and reads when a message arrives; see below. |
 | `intervalSeconds` | `60` | How often `poll` mode reads, 15 at least. `watch` mode also reads every 5 minutes, as a check on the watch. |
-| `wakeKinds` | `request,blocking,timer,job` | The message kinds that wake the session, comma-separated. `none` turns waking off. Each wake is a model turn, so this is the cost lever. |
+| `wakeKinds` | `request,blocking,timer,job` | The message kinds that wake a cold session, comma-separated. `none` turns waking off, warm sessions too. Each wake is a model turn, so this is a cost lever. |
+| `wakeAllWithinMinutes` | `50` | While the session's last turn ended less than this many minutes ago, unread mail of any kind, `fyi` included, wakes it (at most one `fyi`-only wake per 10 minutes, never for a "Re" subject). `0` turns this off: only `wakeKinds` wake. |
+
+### The warm-wake log
+
+A wake that happened only because of the window (at least one message in it is not a `wakeKinds`
+one) appends one line to `warm-wakes.jsonl`, so what the rule costs can be counted. A cold wake,
+and a warm wake for `wakeKinds` messages alone, write nothing. One file per machine; the `session`
+field tells the sessions apart. JSON Lines, one object per line:
+
+```
+{"v":1,"ts":"2026-10-14T13:06:00.000Z","session":"0123abcd-0000-0000-0000-000000000000","addr":"machine-a/repo","idle_min":6,"kinds":{"fyi":1,"request":1},"count":2}
+```
+
+`v` is the format version, `ts` the UTC time of the wake, `idle_min` the minutes since the last
+turn ended (one decimal), `kinds` the count per kind in the wake (keys sorted), `count` the total.
+Keys are only ever added to, with `v` raised if a meaning changes.
+
+Where the file is: the folder named by the `CLAUDE_PLUGIN_DATA` environment variable, if the
+engine gives the hooks module one; otherwise `plugins/data/agent-msg-bus-inbox/` under the Claude
+Code configuration folder (`CLAUDE_CONFIG_DIR`, else `.claude` under the user's home folder,
+`USERPROFILE` or `HOME`). If no folder can be named, nothing is logged. The plugin API has no
+append, so each line is written by reading the file and writing it back whole; the file keeps the
+last 1000 lines. Two sessions logging in the same moment may lose a line. The two folder rules are
+inferred from the plugin API and the layout of the configuration folder, not run live: whether the
+engine hands a hooks module `CLAUDE_PLUGIN_DATA` is unchecked, and an installed plugin's own folder
+under `plugins/data/` is named after the plugin and its marketplace, which the fallback does not try
+to reproduce. A log that cannot be
+written is skipped quietly: the wake still happens.
 
 ⚠️ **`watch` mode subscribes the session's address.** That is a real change in how the session sits
 on the bus. The session shows as live in `peers`. A second session in the same repo binds its own
@@ -150,7 +200,11 @@ session only: `claude --plugin-dir <path to the clone>/claude-code-mod`.
 ## What has been checked
 
 - `claude plugin validate`: passes.
-- `claude plugin test`: 60 tests, against a stand-in for the CLI. They cover finding the inbox, what
+- `claude plugin test` (0.4.0): 86 tests, against a stand-in for the CLI. The 26 added in 0.4.0 cover
+  the warm window, the 10-minute limit and its timer, "Re" subjects, once-only wakes across a restart,
+  non-interactive runs, the pointer-only text (marker strings in subject, body and sender) and the
+  log; 20 of the first 84 failed on 0.3.2 (the 3 old wake tests changed to the pointer text among them).
+  Before that, 60 tests. They cover finding the inbox, what
   is shown and when, the band and its clicks, the wake and its hold through a running turn, the
   timer, re-reading after a bus command, and watch mode. The 2 tests added in 0.3.2 for the path
   the wake names, and the band test changed with them, failed on 0.3.1. Of the 4 hold tests added in 0.3.1, the 2

@@ -22,6 +22,24 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Added
+
+- **The inbox mod wakes a warm session for any unread mail** (mod 0.4.0). New option
+  `wakeAllWithinMinutes` (default 50, 0 = off): while the session's last turn ended less than that
+  many minutes ago, unread mail of any kind, `fyi` included, starts a turn. A session idle longer,
+  or with no turn finished yet, is woken only for `wakeKinds`, as before. This follows the mod-ux
+  repo's `docs/turn-starts.md`, "When a mod may start a turn": an `fyi`-only wake at most once per
+  10 minutes per session (an `fyi` inside the 10 minutes waits and goes out with the next wake, with
+  a timer for the end of the 10 minutes), an `fyi` whose subject starts with "Re" (`/^re\b/i`) never
+  wakes, every message wakes once across reloads, and never in a non-interactive run. Each warm
+  wake appends a JSON line to `warm-wakes.jsonl` (format and path in the mod's README).
+
+### Changed
+
+- **The inbox mod's wake is a pointer only** (mod 0.4.0): counts and kinds, the address, and the
+  `read` and `ack` commands (ack of the last id). It no longer carries the id list, the sender or
+  the subject, which are third-party text. The tests that asserted them were changed to the new text.
+
 ## [0.4.40] — 2026-11-19
 
 ### Fixed
