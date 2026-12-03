@@ -22,6 +22,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.4.41] — 2026-12-03
+
 ### Added
 
 - **The inbox mod wakes a warm session for any unread mail** (mod 0.4.0). New option
