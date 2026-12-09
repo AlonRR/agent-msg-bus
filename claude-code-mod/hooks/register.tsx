@@ -538,14 +538,21 @@ async function reidentify($: EngineInterface, s: State): Promise<void> {
   if (await identify($, s)) await refresh($, s)
 }
 
+/** A state line from `watch`: `connected` names the address actually bound, which may be the fallback, so ask again. */
+function onWatchState($: EngineInterface, s: State, state: string): void {
+  if (state === 'connected') {
+    void reidentify($, s)
+    return
+  }
+  if (state !== 'version_skew') $.ui.status(`bus: watch ${clip(state)}`)
+}
+
 function onWatchLine($: EngineInterface, s: State, line: string): void {
   const frame = parse(line) as Record<string, unknown> | undefined
   if (frame === undefined || frame === null || typeof frame !== 'object') return
   const state = frame._watch
   if (typeof state === 'string') {
-    // `connected` names the address actually bound, which may be the fallback: ask again.
-    if (state === 'connected') void reidentify($, s)
-    else if (state !== 'version_skew') $.ui.status(`bus: watch ${clip(state)}`)
+    onWatchState($, s, state)
     return
   }
   void refresh($, s)
