@@ -5,7 +5,7 @@
 //! can sit in front of NATS instead and no client changes.
 
 use crate::hub::{Auth, Binding, Hub};
-use crate::store::{Message, NewMessage, Registration, Store};
+use crate::store::{Message, NewMessage, Refusal, Registration, Store};
 use axum::extract::ws::{CloseCode, CloseFrame, Message as Ws, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -108,6 +108,9 @@ pub fn app(state: AppState) -> Router {
         .route("/register", post(register))
         .route("/send", post(send))
         .route("/ack", post(ack))
+        .route("/withdraw", post(withdraw))
+        .route("/replace", post(replace))
+        .route("/status", get(status))
         .route("/peers", get(peers))
         .route("/pending", get(pending))
         .route("/pending/sub", get(pending_sub))
@@ -254,10 +257,32 @@ pub struct SendBody {
     pub body: String,
     #[serde(default)]
     pub reply_to: String,
+    /// Ask for a delivery receipt: when the recipient acks past this message, the broker sends the
+    /// sender one message of kind `receipt`. A broker that predates it ignores the field.
+    #[serde(default)]
+    pub receipt: bool,
 }
 
 fn default_kind() -> String {
     "fyi".into()
+}
+
+/// A refusal for a request that claims to be the broker's receipt address, or sends the kind only
+/// the broker may send. Answered before the token binding, so the reason named is the real one in
+/// every binding mode: warn mode lets a mismatched sender through, and this must not be let through.
+fn forged_receipt(from: &str, kind: &str) -> Option<Response> {
+    if from == crate::store::RECEIPT_FROM {
+        return Some(forbidden(&format!(
+            "{from} is the broker's own address: delivery receipts come only from the broker, and \
+             nothing can send as it"
+        )));
+    }
+    if kind.eq_ignore_ascii_case(crate::store::RECEIPT_KIND) {
+        return Some(bad_request(
+            "kind `receipt` is reserved for the broker's delivery receipts; pick another kind",
+        ));
+    }
+    None
 }
 
 async fn send(
@@ -269,6 +294,9 @@ async fn send(
     let bearer = token_from(&headers, &q);
     if !st.auth.check(bearer.as_deref()) {
         return unauthorized();
+    }
+    if let Some(refused) = forged_receipt(&b.from, &b.kind) {
+        return refused;
     }
     // The sender only. Sending TO another machine is what a bus is for.
     let warning = match bind(&st, bearer.as_deref(), "send", &[&b.from]) {
@@ -289,7 +317,8 @@ async fn send(
     // that no longer exists anywhere if the write then failed.
     let stored = {
         let store = st.store.lock().unwrap();
-        match store.send(&nm) {
+        let sent = if b.receipt { store.send_receipted(&nm) } else { store.send(&nm) };
+        match sent {
             Ok(id) => match store.by_id(&id) {
                 Ok(Some(m)) => m,
                 Ok(None) => return server_error_msg("message vanished immediately after insert"),
@@ -298,7 +327,17 @@ async fn send(
             Err(e) => return server_error(e),
         }
     };
-    let pushed = deliver(&st, &stored);
+    let mut report = delivery_report(&st, &stored);
+    if b.receipt {
+        // Said back, so a client can tell this broker honoured the request: an older one ignores
+        // the field, and a receipt that never comes looks like a recipient that never acked.
+        report["receipt"] = serde_json::Value::Bool(true);
+    }
+    reply(report, warning)
+}
+
+fn delivery_report(st: &AppState, stored: &Message) -> serde_json::Value {
+    let pushed = deliver(st, stored);
 
     // `pushed_to: 0` is ambiguous, and it is the only number a sender sees. It means "nobody live
     // matched", which covers three very different situations: the recipient is offline and the
@@ -329,16 +368,13 @@ async fn send(
         ))
     };
 
-    reply(
-        serde_json::json!({
-            "id": stored.id,
-            "pushed_to": pushed,
-            "self_addressed": self_addressed,
-            "recipient_known": known,
-            "note": reason,
-        }),
-        warning,
-    )
+    serde_json::json!({
+        "id": stored.id,
+        "pushed_to": pushed,
+        "self_addressed": self_addressed,
+        "recipient_known": known,
+        "note": reason,
+    })
 }
 
 /// Push a stored message to the live sockets it reaches, and tell the waking-mail feeds. Shared by
@@ -473,6 +509,9 @@ async fn set_timer(
     if !st.auth.check(bearer.as_deref()) {
         return unauthorized();
     }
+    if let Some(refused) = forged_receipt(&b.from, &b.kind) {
+        return refused;
+    }
     let warning = match bind(&st, bearer.as_deref(), "timer", &[&b.from]) {
         Ok(w) => w,
         Err(why) => return forbidden(&why),
@@ -592,10 +631,143 @@ async fn ack(
         Err(e) => return server_error(e),
         Ok(None) => {}
     }
-    match store.ack(&b.addr, &b.up_to_id) {
-        Ok(()) => reply(serde_json::json!({"ok": true}), warning),
+    let receipts = match store.ack(&b.addr, &b.up_to_id) {
+        Ok(made) => made,
+        Err(e) => return server_error(e),
+    };
+    // Pushed after the store is let go: `deliver` takes the same lock. The receipts are already
+    // stored, so a sender that is not connected finds them on its next read.
+    drop(store);
+    for r in &receipts {
+        deliver(&st, r);
+    }
+    reply(serde_json::json!({"ok": true}), warning)
+}
+
+/// What a refusal of a sender's change travels as: the status says whose move it is.
+fn refusal_response(why: &Refusal) -> Response {
+    let status = match why {
+        Refusal::NotFound => StatusCode::NOT_FOUND,
+        Refusal::Timer | Refusal::OtherRecipient => StatusCode::BAD_REQUEST,
+        Refusal::NotSender => StatusCode::FORBIDDEN,
+        Refusal::Acked | Refusal::Withdrawn => StatusCode::CONFLICT,
+    };
+    (status, Json(serde_json::json!({"error": why.to_string()}))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct WithdrawBody {
+    /// The address that sent the message; the token binding covers it as it does for `/send`.
+    pub from: String,
+    pub id: String,
+}
+
+/// Take back a message its recipient has not acked. Only by the address that sent it. Asking again
+/// for one already withdrawn answers 200 with `already: true`.
+async fn withdraw(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    Json(b): Json<WithdrawBody>,
+) -> Response {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
+        return unauthorized();
+    }
+    let warning = match bind(&st, bearer.as_deref(), "withdraw", &[&b.from]) {
+        Ok(w) => w,
+        Err(why) => return forbidden(&why),
+    };
+    let done = st.store.lock().unwrap().withdraw(&b.id, &b.from);
+    match done {
+        Ok(Ok(newly)) => reply(serde_json::json!({"withdrawn": b.id, "already": !newly}), warning),
+        Ok(Err(why)) => refusal_response(&why),
         Err(e) => server_error(e),
     }
+}
+
+#[derive(Deserialize)]
+pub struct ReplaceBody {
+    #[serde(flatten)]
+    pub msg: SendBody,
+    /// The id of the message this one takes the place of.
+    pub replaces: String,
+}
+
+/// Withdraw a message and send its replacement in one step, so the recipient is never left with
+/// both or neither. A route of its own, not a field on `/send`: a broker that predates it answers
+/// 404 here, where it would ignore the field on `/send` and deliver a second message beside the
+/// first.
+async fn replace(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    Json(b): Json<ReplaceBody>,
+) -> Response {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
+        return unauthorized();
+    }
+    let m = b.msg;
+    if let Some(refused) = forged_receipt(&m.from, &m.kind) {
+        return refused;
+    }
+    let warning = match bind(&st, bearer.as_deref(), "replace", &[&m.from]) {
+        Ok(w) => w,
+        Err(why) => return forbidden(&why),
+    };
+    let nm = NewMessage { from: m.from, to: m.to, kind: m.kind, subject: m.subject, body: m.body, reply_to: m.reply_to };
+    let stored = {
+        let store = st.store.lock().unwrap();
+        let made = match store.replace(&b.replaces, &nm, m.receipt) {
+            Ok(made) => made,
+            Err(e) => return server_error(e),
+        };
+        let id = match made {
+            Ok(id) => id,
+            Err(why) => return refusal_response(&why),
+        };
+        match store.by_id(&id) {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return server_error_msg("message vanished immediately after insert"),
+            Err(e) => return server_error(e),
+        }
+    };
+    let mut report = delivery_report(&st, &stored);
+    report["replaces"] = serde_json::Value::String(b.replaces);
+    report["receipt"] = serde_json::Value::Bool(m.receipt);
+    reply(report, warning)
+}
+
+/// Where a message stands, asked by the address that sent it: one of unread, acked, withdrawn,
+/// replaced (with `replaced_by`).
+async fn status(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
+        return unauthorized();
+    }
+    let (Some(id), Some(from)) = (q.get("id"), q.get("from")) else {
+        return bad_request("id and from are required");
+    };
+    let warning = match bind(&st, bearer.as_deref(), "status", &[from]) {
+        Ok(w) => w,
+        Err(why) => return forbidden(&why),
+    };
+    let found = st.store.lock().unwrap().status(id, from);
+    let state = match found {
+        Ok(Ok(state)) => state,
+        Ok(Err(why)) => return refusal_response(&why),
+        Err(e) => return server_error(e),
+    };
+    let mut v = serde_json::json!({"id": id, "state": state.as_str()});
+    if let crate::store::State::Replaced { by } = state {
+        v["replaced_by"] = serde_json::Value::String(by);
+    }
+    reply(v, warning)
 }
 
 /// Read stored history. Does **not** consume or advance a cursor — this is recovery, not delivery.

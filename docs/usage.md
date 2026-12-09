@@ -388,6 +388,51 @@ agent-msg-bus remind <me> --cancel <timer id>
 - **Repeating reminders** are not built in: set the next one when you handle the current one.
 - **Needs broker 0.4.37 or later.** An older broker answers 404, and the client says so.
 
+## Taking a message back, and knowing it arrived
+
+A message is the sender's to change only until the recipient has acked it. After that they may have
+acted on it, and rewriting what they acted on would be worse than refusing. "Acked" means the
+recipient's mailbox cursor has reached the message (an ack of a later message counts, and so does
+one made under a migrated name). A message sent to a pattern counts as acked once any mailbox it
+reached has acked it.
+
+```bash
+agent-msg-bus withdraw <id> --from <me>                       # take it back
+agent-msg-bus send --from <me> --to <them> --subject "..." --replaces <id>   # swap it for a new one
+agent-msg-bus status <id> --from <me> [--json]                # unread | acked | withdrawn | replaced
+agent-msg-bus send --from <me> --to <them> --subject "..." --receipt         # ask for a receipt
+```
+
+- **`withdraw`** is allowed only for the address that sent the message, and the token binding covers
+  `--from` exactly as it does for `send`. The recipient is never shown a withdrawn message: it is
+  gone from `read --unread`, the unread counts in `peers`, `peers --pending` (so a launcher no
+  longer wakes for it) and the replay a subscribing session is sent. The row is kept, and `read` without `--unread` shows it marked `WITHDRAWN`. Withdrawing twice
+  is the same as once. A message already acked is refused (409, "already acked"); an id nothing
+  holds is a 404; a timer id is refused by name, since a timer is cancelled with `remind --cancel`.
+  Mail a live recipient was already pushed cannot be un-pushed: this stops the replay and the count,
+  which is where an unacked message would otherwise be found again.
+- **`send --replaces <id>`** withdraws the old message and stores the new one in a single step, so
+  the recipient is never left with both or neither. The new message gets a new id, goes to the same
+  recipient (a different `--to` is refused), and records what it replaced: `read` prints
+  `replaces <id>` and the JSON carries `"replaces"`. It prints the new id on stdout. Replacing a
+  message already withdrawn or replaced is refused; replace the newest one instead. It does not
+  combine with `--at` or `--in`.
+- **`status`** answers the sender, and only the sender. `--json` prints
+  `{"id": "...", "state": "unread"}`, and for a replaced message
+  `{"id": "...", "state": "replaced", "replaced_by": "<new id>"}`. A message that was withdrawn and
+  then passed by the recipient's cursor is still `withdrawn`, not `acked`.
+- **`send --receipt`** asks for one message of kind `receipt` when the recipient's ack first passes
+  the message. It comes from the broker's own address, `broker/receipt`, which nothing can send as
+  (the broker refuses that address, and the kind `receipt`, on every send route). Its subject names
+  the acked id and its body gives the id, the subject, the acking mailbox and the time. It is made
+  once per message, in the same step as the ack, however many times it is acked again; one ack
+  across several flagged messages makes one receipt each; a withdrawn message never gets one.
+  Receipts are ordinary mail, so ack them like the rest. `receipt` is not among the inbox mod's
+  default wake kinds. A broker that predates receipts ignores the flag; the client says so.
+- **Needs a broker with these routes** (`/withdraw`, `/replace`, `/status`). An older broker answers
+  404 on them and the client says so. Old clients are unaffected: a withdrawn message is hidden on
+  the broker, and the new JSON fields appear only on messages that have them.
+
 ---
 
 ## Troubleshooting

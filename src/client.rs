@@ -53,6 +53,20 @@ fn timers_route(
     }
 }
 
+/// A route that changes or asks about a sent message, with an older broker's 404 said in words. The
+/// broker's own 404 (no such message) carries a JSON error and passes through; a route that does not
+/// exist answers with no body.
+fn editable_route(
+    r: Result<serde_json::Value, ClientError>,
+) -> Result<serde_json::Value, ClientError> {
+    match r {
+        Err(ClientError::Status(404, body)) if !body.contains("error") => Err(ClientError::Http(
+            "this broker predates `withdraw`, `status` and `send --replaces`: update the broker first".into(),
+        )),
+        other => other,
+    }
+}
+
 /// Was this a deadline expiring, rather than a refusal or a broken connection? ureq reports a
 /// timeout as an I/O error somewhere in the source chain, so walk it.
 fn is_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
@@ -237,19 +251,78 @@ impl Client {
         body: &str,
         reply_to: &str,
     ) -> Result<String, ClientError> {
-        let v = self.post(
-            "/send",
-            serde_json::json!({
-                "from": from, "to": to, "kind": kind,
-                "subject": subject, "body": body, "reply_to": reply_to
-            }),
-        )?;
+        self.send_asking(from, to, kind, subject, body, reply_to, false)
+    }
+
+    /// `send`, optionally asking for a delivery receipt. A broker that predates receipts ignores the
+    /// request, and says nothing; its reply lacks `receipt: true`, which is how that is caught here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_asking(
+        &self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        subject: &str,
+        body: &str,
+        reply_to: &str,
+        receipt: bool,
+    ) -> Result<String, ClientError> {
+        let mut msg = serde_json::json!({
+            "from": from, "to": to, "kind": kind,
+            "subject": subject, "body": body, "reply_to": reply_to
+        });
+        if receipt {
+            msg["receipt"] = true.into();
+        }
+        let v = self.post("/send", msg)?;
+        if receipt && v.get("receipt").and_then(|x| x.as_bool()) != Some(true) {
+            eprintln!("agent-msg-bus: this broker does not send receipts: none will arrive for this message");
+        }
         // Surface the broker's explanation when nothing was pushed live, so `pushed_to: 0` stops
         // being mistaken for a delivery failure.
         if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
             eprintln!("agent-msg-bus: {note}");
         }
         Ok(v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string())
+    }
+
+    /// Take back message `id`, which `from` sent and its recipient has not acked. `Ok(true)` when it
+    /// was withdrawn now, `Ok(false)` when it already was.
+    pub fn withdraw(&self, from: &str, id: &str) -> Result<bool, ClientError> {
+        let v = editable_route(self.post("/withdraw", serde_json::json!({"from": from, "id": id})))?;
+        Ok(!v.get("already").and_then(|x| x.as_bool()).unwrap_or(false))
+    }
+
+    /// Send `body` as the replacement of message `replaces`, which `from` sent and its recipient
+    /// has not acked: the old one is withdrawn in the same step. Returns the new message's id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace(
+        &self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        subject: &str,
+        body: &str,
+        reply_to: &str,
+        replaces: &str,
+        receipt: bool,
+    ) -> Result<String, ClientError> {
+        let v = editable_route(self.post(
+            "/replace",
+            serde_json::json!({
+                "from": from, "to": to, "kind": kind, "subject": subject, "body": body,
+                "reply_to": reply_to, "replaces": replaces, "receipt": receipt
+            }),
+        ))?;
+        if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
+            eprintln!("agent-msg-bus: {note}");
+        }
+        Ok(v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string())
+    }
+
+    /// Where message `id` stands, for `from`, who sent it: `{id, state, replaced_by?}`.
+    pub fn status(&self, from: &str, id: &str) -> Result<serde_json::Value, ClientError> {
+        editable_route(self.get(&format!("/status?id={}&from={}", urlencode(id), urlencode(from))))
     }
 
     pub fn ack(&self, addr: &str, up_to_id: &str) -> Result<(), ClientError> {

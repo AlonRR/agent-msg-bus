@@ -112,6 +112,36 @@ enum Cmd {
         /// Hold the message for this long (30s, 10m, 2h, 1d), counted on the broker's clock.
         #[arg(long = "in", id = "in_", value_name = "INTERVAL")]
         in_: Option<String>,
+        /// Replace message <ID> instead of sending a new one: withdraw it and send this in one step.
+        /// Only by the sender, only to the same recipient, only until the recipient has acked it
+        /// (or one after it). Prints the new id. Needs a broker with `withdraw`.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["at", "in_"])]
+        replaces: Option<String>,
+        /// Ask for a delivery receipt: when the recipient acks past this message, the broker sends
+        /// you one message of kind `receipt`. Not with --at/--in.
+        #[arg(long, conflicts_with_all = ["at", "in_"])]
+        receipt: bool,
+    },
+    /// Take back a message its recipient has not acked, so it is never delivered.
+    ///
+    /// Only by the address that sent it (`--from`), and only until the recipient's mailbox has acked
+    /// it or a later message: after that they may have acted on it, and this is refused with
+    /// "already acked". The message stays in `read`'s log, marked WITHDRAWN. Withdrawing twice is
+    /// the same as once. Needs a broker with `withdraw`.
+    Withdraw {
+        id: String,
+        #[arg(long)]
+        from: String,
+    },
+    /// Where a message you sent stands: unread, acked, withdrawn, or replaced (with the new id).
+    ///
+    /// Only the address that sent it (`--from`) can ask. `--json` prints {id, state, replaced_by?}.
+    Status {
+        id: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        json: bool,
     },
     /// Set a reminder: a message of kind `timer` to ADDR, from ADDR, delivered at a time. The one
     /// message an address is ever delivered from itself. Needs broker 0.4.37 or later.
@@ -808,12 +838,30 @@ fn send_confirmation(id: &str, from: &str, to: &str) -> String {
     format!("sent {id}  {from}  ->  {to}")
 }
 
+/// What `status` prints: the broker's reply as JSON, or one line for a person.
+fn status_line(v: &serde_json::Value, json: bool) -> String {
+    if json {
+        return v.to_string();
+    }
+    let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
+    match v.get("replaced_by").and_then(|s| s.as_str()) {
+        Some(by) => format!("{state} by {by}"),
+        None => state.to_string(),
+    }
+}
+
 /// One stored message, in the layout `read` has always printed.
 fn print_message(m: &agent_msg_bus::store::Message) {
     println!("{}", "=".repeat(76));
     println!("id      : {}", m.id);
     println!("from    : {}  ->  {}   [{}]", m.from, m.to, m.kind);
     println!("ts      : {}", m.ts);
+    if let Some(old) = &m.replaces {
+        println!("note    : replaces {old}");
+    }
+    if let Some(at) = &m.withdrawn_at {
+        println!("note    : WITHDRAWN {at} (its sender took it back; it was never delivered as unread)");
+    }
     println!("subject : {}", m.subject);
     println!("{}", "-".repeat(76));
     println!("{}", m.body);
@@ -1162,7 +1210,7 @@ fn run_client(cli: &Cli) {
             .register(addr, session_id, machine, repo, cwd, *pid)
             .map(|_| println!("registered {addr}"))
             .map_err(Into::into),
-        Cmd::Send { from, to, kind, subject, body, body_file, reply_to, at, in_ } => {
+        Cmd::Send { from, to, kind, subject, body, body_file, reply_to, at, in_, replaces, receipt } => {
             let resolved = read_body(body, body_file.as_deref());
             // Warn, never refuse: an unknown `--to` already only warns, three sessions are live on
             // this bus, and a send that starts rejecting mid-flight is a worse failure than the one
@@ -1184,7 +1232,17 @@ fn run_client(cli: &Cli) {
                     })
                     .map_err(Into::into));
             }
-            c.send(from, to, kind, subject, &resolved, reply_to)
+            if let Some(old) = replaces {
+                return report(
+                    c.replace(from, to, kind, subject, &resolved, reply_to, old, *receipt)
+                        .map(|id| {
+                            println!("{id}");
+                            eprintln!("replaced {old} with {id}: {from} -> {to}");
+                        })
+                        .map_err(Into::into),
+                );
+            }
+            c.send_asking(from, to, kind, subject, &resolved, reply_to, *receipt)
                 .map(|id| {
                     // The id alone goes to stdout, so `ID=$(... send ...)` keeps working.
                     println!("{id}");
@@ -1198,6 +1256,14 @@ fn run_client(cli: &Cli) {
                 })
                 .map_err(Into::into)
         }
+        Cmd::Withdraw { id, from } => c
+            .withdraw(from, id)
+            .map(|now| println!("{} {id}", if now { "withdrew" } else { "already withdrawn" }))
+            .map_err(Into::into),
+        Cmd::Status { id, from, json } => c
+            .status(from, id)
+            .map(|v| println!("{}", status_line(&v, *json)))
+            .map_err(Into::into),
         Cmd::Remind { addr, at, in_, subject, body, body_file, list, cancel } => {
             if *list {
                 c.timers(addr)

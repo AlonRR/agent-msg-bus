@@ -22,6 +22,29 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Added
+
+- **`withdraw <id> --from <addr>`** takes back a message its recipient has not acked. Only its
+  sender can, under the same token binding as `send`; refused 409 once the recipient's mailbox
+  cursor (resolved through migrations) has reached it, 404 for an id nothing holds, 400 for a timer
+  id. The row is kept with a `withdrawn_at` time and is skipped by `pending_for`, `/messages
+  ?unread=1`, `/peers` counts, `/pending` (which `/pending/sub` catches up from) and the replay on subscribe; `read`
+  without `--unread` shows it marked `WITHDRAWN`. Withdrawing twice is the same as once.
+- **`send --replaces <id>`** (route `POST /replace`, its own route so an older broker answers 404
+  instead of delivering a second message): withdraws the old message and stores the new one, with a
+  new id and `replaces` set, in one transaction. Same recipient and same sender required, refused
+  once acked or already withdrawn. `read` prints `replaces <id>`; the JSON carries `replaces`.
+- **`status <id> --from <addr> [--json]`** (`GET /status`): `unread`, `acked`, `withdrawn` or
+  `replaced`, with `replaced_by`. Sender only.
+- **`send --receipt`**: when an ack first passes a flagged message, the broker sends its sender one
+  message of kind `receipt` from `broker/receipt`, in the same transaction as the ack. Exactly once
+  per message, none for a withdrawn one. Every send route refuses `broker/receipt` as the sender
+  and `receipt` as the kind, in every binding mode. The inbox mod is unchanged: `receipt` is not a
+  default wake kind.
+- The `messages` table gains `withdrawn_at`, `replaces`, `receipt` and `receipted_at`, added in place
+  on an existing database (guarded by `pragma_table_info`). A message's JSON gains `withdrawn_at` and
+  `replaces` only when set, so what a client reads today is unchanged.
+
 ## [0.4.41] — 2026-12-03
 
 ### Added

@@ -36,6 +36,106 @@ pub struct Message {
     pub subject: String,
     pub body: String,
     pub reply_to: String,
+    /// When the sender withdrew it. Absent from the JSON until it happens, so a reader that never
+    /// heard of withdrawal sees the shape it always did. A withdrawn message is kept, never deleted,
+    /// and is shown only in the stored log, marked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_at: Option<String>,
+    /// The id of the message this one replaced. Absent unless it is a replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+}
+
+/// What `row_sent_by` found.
+struct SentRow {
+    sender: String,
+    recipient: String,
+    withdrawn: bool,
+}
+
+fn message_row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: r.get(0)?,
+        ts: r.get(1)?,
+        from: r.get(2)?,
+        to: r.get(3)?,
+        kind: r.get(4)?,
+        subject: r.get(5)?,
+        body: r.get(6)?,
+        reply_to: r.get(7)?,
+        withdrawn_at: r.get(8)?,
+        replaces: r.get(9)?,
+    })
+}
+
+/// The address delivery receipts come from. No client can send as it (`/send` refuses it), so a
+/// receipt is the broker's word and never a sender's claim. Not under any machine's name, so no
+/// token is bound to it and a reply to it reaches no one.
+pub const RECEIPT_FROM: &str = "broker/receipt";
+
+/// The kind of a delivery receipt. Only the broker makes one.
+pub const RECEIPT_KIND: &str = "receipt";
+
+/// Why a sender's change to a message was refused. `Display` says it in words for the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Refusal {
+    /// No message has that id.
+    NotFound,
+    /// A timer or reminder id: not mail until it is due, and it is cancelled, not withdrawn.
+    Timer,
+    /// Only the address that sent a message can change it.
+    NotSender,
+    /// The recipient's mailbox has acked it, or something after it: they may have acted on it.
+    Acked,
+    /// Already withdrawn (or already replaced), so there is nothing to replace.
+    Withdrawn,
+    /// A replacement goes to the same recipient as what it replaces.
+    OtherRecipient,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Refusal::NotFound => "no message has that id",
+            Refusal::Timer => {
+                "that is a timer id, not a message: cancel it with `remind <its sender> --cancel <id>`"
+            }
+            Refusal::NotSender => "only the address that sent a message can change it",
+            Refusal::Acked => {
+                "already acked: the recipient's mailbox has acked it or a later message, so it may \
+                 have been acted on. Send a new message instead"
+            }
+            Refusal::Withdrawn => {
+                "that message was already withdrawn or replaced, so there is nothing to replace. \
+                 Send a new message instead"
+            }
+            Refusal::OtherRecipient => "a replacement must go to the same recipient as the message it replaces",
+        })
+    }
+}
+
+/// Where a message the sender asks about stands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum State {
+    /// Not acked, not withdrawn: still waiting for its recipient.
+    Unread,
+    /// The recipient's mailbox cursor has reached it.
+    Acked,
+    /// Withdrawn by its sender and not replaced.
+    Withdrawn,
+    /// Withdrawn by `replace`; `by` is the message that took its place.
+    Replaced { by: String },
+}
+
+impl State {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            State::Unread => "unread",
+            State::Acked => "acked",
+            State::Withdrawn => "withdrawn",
+            State::Replaced { .. } => "replaced",
+        }
+    }
 }
 
 /// A message held until `due` (Phase 11 piece C). It becomes an ordinary message, with an id
@@ -336,6 +436,26 @@ impl Store {
         if !has_version {
             conn.execute_batch("ALTER TABLE registry ADD COLUMN version TEXT NOT NULL DEFAULT '';")?;
         }
+
+        // What a sender can still do to a message nobody has acked. All four are added by ALTER,
+        // guarded by `pragma_table_info`, so an existing database upgrades in place and a row from
+        // before them reads as it always did: not withdrawn, not a replacement, no receipt asked.
+        for (col, ddl) in [
+            ("withdrawn_at", "ALTER TABLE messages ADD COLUMN withdrawn_at TEXT;"),
+            ("replaces", "ALTER TABLE messages ADD COLUMN replaces TEXT;"),
+            ("receipt", "ALTER TABLE messages ADD COLUMN receipt INTEGER NOT NULL DEFAULT 0;"),
+            ("receipted_at", "ALTER TABLE messages ADD COLUMN receipted_at TEXT;"),
+        ] {
+            let has: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1")?
+                .exists([col])?;
+            if !has {
+                conn.execute_batch(ddl)?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_replaces ON messages(replaces) WHERE replaces IS NOT NULL;",
+        )?;
         Ok(Store { conn })
     }
 
@@ -426,17 +546,156 @@ impl Store {
     }
 
     pub fn send(&self, m: &NewMessage) -> Result<String> {
+        self.insert(m, false, None)
+    }
+
+    /// `send`, asking for a receipt: when the recipient's ack first passes this message the broker
+    /// sends the sender one message of kind `receipt`.
+    pub fn send_receipted(&self, m: &NewMessage) -> Result<String> {
+        self.insert(m, true, None)
+    }
+
+    fn insert(&self, m: &NewMessage, receipt: bool, replaces: Option<&str>) -> Result<String> {
         // Read from the table, not kept in memory, so it holds across a restart. `id` is the
         // primary key, so this is one index lookup.
         let newest: Option<String> =
             self.conn.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0))?;
         let (id, ts) = mint_after(newest.as_deref(), time::OffsetDateTime::now_utc());
         self.conn.execute(
-            "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, ts, m.from, m.to, m.kind, m.subject, m.body, m.reply_to],
+            "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, receipt, replaces)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![id, ts, m.from, m.to, m.kind, m.subject, m.body, m.reply_to, receipt, replaces],
         )?;
         Ok(id)
+    }
+
+    /// The reading position of a mailbox (its owner, not an alias): "" before it has one.
+    fn cursor_of(&self, owner: &str) -> Result<String> {
+        let found: Option<String> = self
+            .conn
+            .query_row("SELECT up_to FROM cursors WHERE addr = ?1", params![owner], |r| r.get(0))
+            .ok();
+        Ok(found.unwrap_or_default())
+    }
+
+    /// Has a mailbox that `recipient` reaches acked message `id`, or one after it?
+    ///
+    /// A named recipient has one mailbox (an alias resolves to it), so its cursor decides. A
+    /// pattern reaches many, and once any of them has acked the message somebody may have acted on
+    /// it, so any one cursor at or past `id` counts. A cursor that was set past a message without
+    /// an ack, as a new address's is, still counts: it is the same cursor `pending_for` uses.
+    fn is_acked(&self, recipient: &str, id: &str) -> Result<bool> {
+        if !recipient.contains('*') {
+            let owner = self.mailbox_of(recipient)?;
+            return Ok(self.cursor_of(&owner)?.as_str() >= id);
+        }
+        let mut stmt = self.conn.prepare("SELECT addr FROM cursors WHERE up_to >= ?1")?;
+        let owners = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        for owner in owners {
+            let names = self.names_for(&owner?)?;
+            if names.iter().any(|n| addr_matches(recipient, n)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The sender and recipient of message `id`, if `from` sent it. The checks every change a
+    /// sender makes starts with, in the order a caller can act on them.
+    fn row_sent_by(&self, id: &str, from: &str) -> Result<std::result::Result<SentRow, Refusal>> {
+        if is_timer_id(id) {
+            return Ok(Err(Refusal::Timer));
+        }
+        let found = self.conn.query_row(
+            "SELECT sender, recipient, withdrawn_at FROM messages WHERE id = ?1",
+            params![id],
+            |r| Ok(SentRow { sender: r.get(0)?, recipient: r.get(1)?, withdrawn: r.get::<_, Option<String>>(2)?.is_some() }),
+        );
+        match found {
+            Ok(row) if row.sender == from => Ok(Ok(row)),
+            Ok(_) => Ok(Err(Refusal::NotSender)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Err(Refusal::NotFound)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Withdraw message `id`, which only its sender `from` can do, and only until its recipient's
+    /// mailbox acks it. `Ok(true)` is a withdrawal made now, `Ok(false)` one already made: asking
+    /// twice is the same as once. The row is kept, marked, never deleted.
+    ///
+    /// The checks and the write are one transaction, so an ack cannot land between them.
+    pub fn withdraw(&self, id: &str, from: &str) -> Result<std::result::Result<bool, Refusal>> {
+        let tx = self.write_tx()?;
+        let row = match self.row_sent_by(id, from)? {
+            Ok(row) => row,
+            Err(why) => return Ok(Err(why)),
+        };
+        if row.withdrawn {
+            return Ok(Ok(false));
+        }
+        if self.is_acked(&row.recipient, id)? {
+            return Ok(Err(Refusal::Acked));
+        }
+        self.mark_withdrawn(id)?;
+        tx.commit()?;
+        Ok(Ok(true))
+    }
+
+    /// Replace message `id` with `m`: withdraw the old one and store the new one, which records
+    /// what it replaces, in one transaction. Everything `withdraw` checks, plus the same recipient,
+    /// and the old one must not be withdrawn already. Returns the new message's id.
+    pub fn replace(
+        &self,
+        id: &str,
+        m: &NewMessage,
+        receipt: bool,
+    ) -> Result<std::result::Result<String, Refusal>> {
+        let tx = self.write_tx()?;
+        let row = match self.row_sent_by(id, &m.from)? {
+            Ok(row) => row,
+            Err(why) => return Ok(Err(why)),
+        };
+        if row.withdrawn {
+            return Ok(Err(Refusal::Withdrawn));
+        }
+        if row.recipient != m.to {
+            return Ok(Err(Refusal::OtherRecipient));
+        }
+        if self.is_acked(&row.recipient, id)? {
+            return Ok(Err(Refusal::Acked));
+        }
+        self.mark_withdrawn(id)?;
+        let new_id = self.insert(m, receipt, Some(id))?;
+        tx.commit()?;
+        Ok(Ok(new_id))
+    }
+
+    /// Where message `id` stands, for the address that sent it.
+    pub fn status(&self, id: &str, from: &str) -> Result<std::result::Result<State, Refusal>> {
+        let row = match self.row_sent_by(id, from)? {
+            Ok(row) => row,
+            Err(why) => return Ok(Err(why)),
+        };
+        if row.withdrawn {
+            let by: Option<String> = self
+                .conn
+                .query_row("SELECT MIN(id) FROM messages WHERE replaces = ?1", params![id], |r| r.get(0))?;
+            return Ok(Ok(by.map_or(State::Withdrawn, |by| State::Replaced { by })));
+        }
+        let acked = self.is_acked(&row.recipient, id)?;
+        Ok(Ok(if acked { State::Acked } else { State::Unread }))
+    }
+
+    /// A write transaction taken up front, so the reads that decide a change and the change are
+    /// not interleaved with another writer's. Dropped without `commit`, it rolls back.
+    fn write_tx(&self) -> Result<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+    }
+
+    fn mark_withdrawn(&self, id: &str) -> Result<()> {
+        let now = ts_of(time::OffsetDateTime::now_utc());
+        self.conn.execute("UPDATE messages SET withdrawn_at = ?1 WHERE id = ?2", params![now, id])?;
+        Ok(())
     }
 
     /// Hold `m` until `due`, a time in `ts_of` form. Returns the timer's id.
@@ -711,23 +970,12 @@ impl Store {
             .unwrap_or_default();
 
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to
+            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces
                FROM messages
-              WHERE id > ?1 AND (sender <> ?2 OR kind = 'timer')
+              WHERE id > ?1 AND withdrawn_at IS NULL AND (sender <> ?2 OR kind = 'timer')
               ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map(params![cursor, owner], |r| {
-            Ok(Message {
-                id: r.get(0)?,
-                ts: r.get(1)?,
-                from: r.get(2)?,
-                to: r.get(3)?,
-                kind: r.get(4)?,
-                subject: r.get(5)?,
-                body: r.get(6)?,
-                reply_to: r.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![cursor, owner], message_row)?;
 
         // Pattern matching stays in Rust rather than SQL GLOB: one implementation, directly unit
         // tested, with no dependency on SQLite's glob dialect quirks.
@@ -749,21 +997,10 @@ impl Store {
     /// recipient would see something no replay could reproduce.
     pub fn by_id(&self, id: &str) -> Result<Option<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to
+            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces
                FROM messages WHERE id = ?1",
         )?;
-        let mut rows = stmt.query_map(params![id], |r| {
-            Ok(Message {
-                id: r.get(0)?,
-                ts: r.get(1)?,
-                from: r.get(2)?,
-                to: r.get(3)?,
-                kind: r.get(4)?,
-                subject: r.get(5)?,
-                body: r.get(6)?,
-                reply_to: r.get(7)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![id], message_row)?;
         rows.next().transpose()
     }
 
@@ -772,7 +1009,12 @@ impl Store {
     /// Resolved to the mailbox, so an ack under any name it answers to advances the one cursor it
     /// has. A session acking under its predecessor's name would otherwise write to a cursor nothing
     /// consults, and be shown the same mail on every reconnect.
-    pub fn ack(&self, addr: &str, up_to: &str) -> Result<()> {
+    ///
+    /// Returns the delivery receipts this ack made, already stored, for the caller to push: one for
+    /// each message that asked for one (`send --receipt`) and that this ack is the first to pass.
+    /// The receipts and the cursor move in one transaction, so a receipt is made once, however the
+    /// ack is repeated.
+    pub fn ack(&self, addr: &str, up_to: &str) -> Result<Vec<Message>> {
         // REFUSE ANYTHING THAT IS NOT AN ID. The cursor is compared lexicographically, so a stray
         // string is not a slightly-wrong cursor — prose sorts above every id that can ever be
         // minted, and this mailbox would then match nothing for the rest of its life. Silently.
@@ -785,12 +1027,55 @@ impl Store {
             return Err(rusqlite::Error::InvalidParameterName(why));
         }
         let owner = self.mailbox_of(addr)?;
+        let tx = self.write_tx()?;
+        let before = self.cursor_of(&owner)?;
         self.conn.execute(
             "INSERT INTO cursors(addr, up_to) VALUES (?1, ?2)
              ON CONFLICT(addr) DO UPDATE SET up_to = ?2 WHERE ?2 > cursors.up_to",
             params![owner, up_to],
         )?;
-        Ok(())
+        let made = if up_to > before.as_str() { self.issue_receipts(&owner, &before, up_to)? } else { Vec::new() };
+        tx.commit()?;
+        made.iter().filter_map(|id| self.by_id(id).transpose()).collect()
+    }
+
+    /// Send each flagged message in `(before, up_to]` that `owner` receives its sender's receipt,
+    /// and mark it done so no later ack repeats it. Returns the receipts' ids.
+    ///
+    /// Never for a withdrawn message: it was taken back, so nobody read it. A message a mailbox
+    /// received that was addressed to a pattern is receipted by whichever mailbox acks it first.
+    fn issue_receipts(&self, owner: &str, before: &str, up_to: &str) -> Result<Vec<String>> {
+        let flagged: Vec<(String, String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, sender, recipient, subject FROM messages
+                  WHERE receipt = 1 AND receipted_at IS NULL AND withdrawn_at IS NULL
+                    AND id > ?1 AND id <= ?2 AND sender <> ?3
+                  ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![before, up_to, owner], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            rows.collect::<Result<_>>()?
+        };
+        let names = self.names_for(owner)?;
+        let now = ts_of(time::OffsetDateTime::now_utc());
+        let mut made = Vec::new();
+        for (id, sender, recipient, subject) in flagged {
+            if !names.iter().any(|n| addr_matches(&recipient, n)) {
+                continue;
+            }
+            self.conn.execute("UPDATE messages SET receipted_at = ?1 WHERE id = ?2", params![now, id])?;
+            let receipt = NewMessage {
+                from: RECEIPT_FROM.into(),
+                to: sender,
+                kind: RECEIPT_KIND.into(),
+                subject: format!("receipt: {id} acked"),
+                body: format!("id: {id}\nsubject: {subject}\nrecipient: {owner}\nacked at: {now}\n"),
+                reply_to: String::new(),
+            };
+            made.push(self.insert(&receipt, false, None)?);
+        }
+        Ok(made)
     }
 
     /// Stored history for an address, independent of the cursor.
@@ -805,23 +1090,12 @@ impl Store {
     pub fn history(&self, addr: &str, since: Option<&str>, limit: usize) -> Result<Vec<Message>> {
         let since = since.unwrap_or("");
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to
+            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces
                FROM messages
               WHERE id > ?1
               ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map(params![since], |r| {
-            Ok(Message {
-                id: r.get(0)?,
-                ts: r.get(1)?,
-                from: r.get(2)?,
-                to: r.get(3)?,
-                kind: r.get(4)?,
-                subject: r.get(5)?,
-                body: r.get(6)?,
-                reply_to: r.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![since], message_row)?;
         // Sent-or-received: a session recovering a conversation wants both halves, not just inbound.
         // Aliases count too, so a migrated mailbox can read its predecessor's history.
         let names = self.names_for(addr)?;
@@ -1013,21 +1287,10 @@ impl Store {
     /// accepted, stored forever, and invisible — the sender having been told it would be delivered.
     pub fn orphaned_messages(&self, limit: usize) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to
+            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces
                FROM messages ORDER BY id DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Message {
-                id: r.get(0)?,
-                ts: r.get(1)?,
-                from: r.get(2)?,
-                to: r.get(3)?,
-                kind: r.get(4)?,
-                subject: r.get(5)?,
-                body: r.get(6)?,
-                reply_to: r.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map([], message_row)?;
         let mut out = Vec::new();
         for row in rows {
             let m = row?;
