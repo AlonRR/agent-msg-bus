@@ -649,6 +649,23 @@ function busCommandsRun(tool: string, command: unknown): string[] {
   return busSubcommands(command)
 }
 
+/** The main loop's turn ended, however it ended: note when the session went idle, and release a wake held for the turn. */
+async function onTurnEnd($: EngineInterface, s: State, turnId: string): Promise<void> {
+  // When the session went idle: what makes it warm. Kept in the store, where a reload cannot lose it.
+  if (s.session !== '') {
+    await quietly((async () => $.store.set(`turnEnd:${s.session}`, await $.clock.now()))())
+  }
+  if (s.turn !== turnId) {
+    return
+  }
+  s.turn = undefined
+  if (!s.held) {
+    return
+  }
+  s.held = false
+  void refresh($, s)
+}
+
 /** A click on a header opens its body under it, a second click closes it. */
 function openOrClose($: EngineInterface, s: State, id: string): void {
   void quietly(update($, openedAtom, (cur): Opened | null => {
@@ -706,15 +723,7 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
     if (e.agentId === undefined) {
-      // When the session went idle: what makes it warm. Kept in the store, where a reload cannot lose it.
-      if (s.session !== '') await quietly((async () => $.store.set(`turnEnd:${s.session}`, await $.clock.now()))())
-      if (s.turn === e.turnId) {
-        s.turn = undefined
-        if (s.held) {
-          s.held = false
-          void refresh($, s)
-        }
-      }
+      await onTurnEnd($, s, e.turnId)
     }
     return done
   }).catch(($, e, next) => next(e))
