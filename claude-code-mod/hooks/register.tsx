@@ -558,19 +558,35 @@ function onWatchLine($: EngineInterface, s: State, line: string): void {
   void refresh($, s)
 }
 
+/** Hands each whole line in `buf` to onWatchLine and returns what is left: the start of a line not yet finished. */
+function takeWatchLines($: EngineInterface, s: State, buf: string): string {
+  let rest = buf
+  for (let nl = rest.indexOf('\n'); nl >= 0; nl = rest.indexOf('\n')) {
+    onWatchLine($, s, rest.slice(0, nl).trim())
+    rest = rest.slice(nl + 1)
+  }
+  return rest
+}
+
+/** The arguments of `watch` for this inbox: the fallback name only when the address is not pinned. */
+function watchArgs(me: Me): string[] {
+  const args = ['watch', me.address]
+  if (me.fallback !== null && !me.pinned) {
+    args.push('--fallback', me.fallback)
+  }
+  return args
+}
+
 async function watchOnce($: EngineInterface, s: State): Promise<void> {
-  if (s.me === undefined) return
-  const args = ['watch', s.me.address]
-  if (s.me.fallback !== null && !s.me.pinned) args.push('--fallback', s.me.fallback)
+  if (s.me === undefined) {
+    return
+  }
   let buf = ''
   try {
-    const child = $.process.spawn({ argv: [s.bin, ...args], env: { CLAUDE_CODE_SESSION_ID: s.session } })
+    const child = $.process.spawn({ argv: [s.bin, ...watchArgs(s.me)], env: { CLAUDE_CODE_SESSION_ID: s.session } })
     for await (const piece of child) {
-      if (piece.stream !== 'stdout') continue
-      buf += piece.text
-      for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
-        onWatchLine($, s, buf.slice(0, nl).trim())
-        buf = buf.slice(nl + 1)
+      if (piece.stream === 'stdout') {
+        buf = takeWatchLines($, s, buf + piece.text)
       }
     }
   } catch {
