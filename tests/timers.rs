@@ -267,6 +267,28 @@ async fn an_older_broker_is_named_as_the_reason() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("0.4.37"), "{out:?}");
 }
 
+/// Polls `addr`'s mailbox until mail shows up or `until` passes. Stops at once, with `true`, when the
+/// broker has exited: it lost its port to another test's broker.
+fn wait_for_mail(
+    broker: &mut std::process::Child,
+    c: &Client,
+    addr: &str,
+    until: std::time::Instant,
+) -> (Vec<agent_msg_bus::store::Message>, bool) {
+    while std::time::Instant::now() < until {
+        if broker.try_wait().unwrap().is_some() {
+            return (Vec::new(), true);
+        }
+        if let Ok((g, _)) = c.read_unread(addr, 10) {
+            if !g.is_empty() {
+                return (g, false);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    (Vec::new(), false)
+}
+
 /// `serve` itself must run the timer task. A test that starts the task by hand proves nothing
 /// about the binary that is deployed. This also covers a timer that came due while the broker was
 /// down: it fires when the broker starts.
@@ -315,21 +337,7 @@ async fn the_real_serve_fires_timers_including_ones_due_while_it_was_down() {
                 .unwrap();
             let c = Client::new(&format!("http://127.0.0.1:{port}"), OWN);
             let until = std::time::Instant::now() + Duration::from_secs(30);
-            let mut got = Vec::new();
-            let mut lost_port = false;
-            while std::time::Instant::now() < until {
-                if broker.try_wait().unwrap().is_some() {
-                    lost_port = true;
-                    break;
-                }
-                if let Ok((g, _)) = c.read_unread("machine-a/b", 10) {
-                    if !g.is_empty() {
-                        got = g;
-                        break;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
+            let (got, lost_port) = wait_for_mail(&mut broker, &c, "machine-a/b", until);
             let still_ours = broker.try_wait().unwrap().is_none();
             let _ = broker.kill();
             let _ = broker.wait();
