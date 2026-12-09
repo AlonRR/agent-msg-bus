@@ -440,6 +440,43 @@ function armFyiTimer($: EngineInterface, s: State, ms: number): void {
   })
 }
 
+/** The ids this machine has already woken for at `key`; an unreadable record wakes as if empty: a message twice is better than none. */
+async function wokenIds($: EngineInterface, key: string): Promise<string[]> {
+  try {
+    const got = await $.store.get(key)
+    if (Array.isArray(got)) return got.filter((v): v is string => typeof v === 'string')
+  } catch {
+    // Falls through to empty.
+  }
+  return []
+}
+
+const isFyi = (m: Wire): boolean => m.kind.toLowerCase() === 'fyi'
+const inKinds = (s: State, m: Wire): boolean => s.wakeKinds.has(m.kind.toLowerCase())
+
+/**
+ * Which of the `open` messages to wake for now. Not fyi: a waking kind, or any kind while warm. An fyi:
+ * while warm or when wakeKinds names it, and never a "Re"; one alone waits out the gap since the last fyi
+ * wake, and arms a timer for the rest of it.
+ */
+async function freshMessages($: EngineInterface, s: State, open: Wire[], isWarm: boolean, now: number): Promise<Wire[]> {
+  const isHard = (m: Wire) => !isFyi(m) && (inKinds(s, m) || isWarm)
+  const isSoft = (m: Wire) => isFyi(m) && (inKinds(s, m) || isWarm) && !isReply(m.subject)
+  if (open.some(isHard)) {
+    return open.filter(m => isHard(m) || isSoft(m))
+  }
+  if (!open.some(isSoft)) {
+    return []
+  }
+  const last = stamp(await remembered($, `fyiWake:${s.session}`))
+  const left = last === undefined ? 0 : Math.min(FYI_GAP_MS, last + FYI_GAP_MS - now)
+  if (left > 0) {
+    armFyiTimer($, s, left)
+    return []
+  }
+  return open.filter(isSoft)
+}
+
 /**
  * Starts a turn for the messages no session on this machine has woken for yet, as the header says:
  * a warm session for any kind, a cold one for `wakeKinds`, fyi at most once per 10 minutes and
@@ -448,13 +485,7 @@ function armFyiTimer($: EngineInterface, s: State, ms: number): void {
  */
 async function wake($: EngineInterface, s: State, addr: string, seen: Wire[], isWhole: boolean): Promise<void> {
   const key = `woken:${addr}`
-  let before: string[] = []
-  try {
-    const got = await $.store.get(key)
-    if (Array.isArray(got)) before = got.filter((v): v is string => typeof v === 'string')
-  } catch {
-    // An unreadable record wakes as if empty: a message twice is better than none.
-  }
+  const before = await wokenIds($, key)
   let now: number
   try {
     now = await $.clock.now()
@@ -466,34 +497,30 @@ async function wake($: EngineInterface, s: State, addr: string, seen: Wire[], is
   const idleMs = ended === undefined ? undefined : Math.max(0, now - ended)
   const isWarm = idleMs !== undefined && idleMs < s.warmMs
   const woken = new Set(before)
-  const open = seen.filter(m => !woken.has(m.id))
-  const isFyi = (m: Wire) => m.kind.toLowerCase() === 'fyi'
-  const inKinds = (m: Wire) => s.wakeKinds.has(m.kind.toLowerCase())
-  // Not fyi: a waking kind, or any kind while warm. An fyi: while warm or when wakeKinds names it, and never a "Re".
-  const isHard = (m: Wire) => !isFyi(m) && (inKinds(m) || isWarm)
-  const isSoft = (m: Wire) => isFyi(m) && (inKinds(m) || isWarm) && !isReply(m.subject)
-  let fresh: Wire[] = []
-  if (open.some(isHard)) {
-    fresh = open.filter(m => isHard(m) || isSoft(m))
-  } else if (open.some(isSoft)) {
-    const last = stamp(await remembered($, `fyiWake:${s.session}`))
-    const left = last === undefined ? 0 : Math.min(FYI_GAP_MS, last + FYI_GAP_MS - now)
-    if (left > 0) armFyiTimer($, s, left)
-    else fresh = open.filter(isSoft)
+  const fresh = await freshMessages($, s, seen.filter(m => !woken.has(m.id)), isWarm, now)
+  if (fresh.length === 0 && !isWhole) {
+    return
   }
-  if (fresh.length === 0 && !isWhole) return
   const waiting = new Set(seen.map(m => m.id))
   const kept = isWhole ? before.filter(id => waiting.has(id)) : before
   const after = [...kept, ...fresh.map(m => m.id)]
-  if (fresh.length === 0 && after.length === before.length) return
+  if (fresh.length === 0 && after.length === before.length) {
+    return
+  }
   // Marked before the prompt goes, whatever comes of it: a refused prompt retried every poll would
   // be a turn on a clock.
   await quietly($.store.set(key, after))
-  if (fresh.length === 0) return
-  if (fresh.some(isFyi)) await quietly($.store.set(`fyiWake:${s.session}`, now))
+  if (fresh.length === 0) {
+    return
+  }
+  if (fresh.some(isFyi)) {
+    await quietly($.store.set(`fyiWake:${s.session}`, now))
+  }
   void quietly($.prompt.submit({ text: wakeText(addr, fresh, s.bin) }))
   // Only a wake the window alone allowed is logged; a failure to log is no reason to hold the wake.
-  if (idleMs !== undefined && fresh.some(m => !inKinds(m))) await quietly(logWarmWake($, s, addr, fresh, idleMs, now))
+  if (idleMs !== undefined && fresh.some(m => !inKinds(s, m))) {
+    await quietly(logWarmWake($, s, addr, fresh, idleMs, now))
+  }
 }
 
 /** The waking messages behind what the band lists, read only when more is waiting than it shows. */
