@@ -907,6 +907,17 @@ describe('watch mode', () => {
     await w.clock.advance(1_000)
     expect(spawned.length).toBe(2)
   })
+
+  test('a state line other than connected is said in the status line, version_skew is not, and none of them reads; junk lines do nothing', WATCH, async ($, on) => {
+    const w = world(on)
+    const state = (name: string) => JSON.stringify({ _watch: name, at: '2026-10-14T12:00:00Z' }) + '\n'
+    watching(on, w, [[state('reconnecting'), state('version_skew'), 'not json\n', 'null\n', '5\n']])
+    await start($, w)
+    expect(reads(w)).toBe(1)
+    await w.clock.advance(1_000)
+    expect(reads(w)).toBe(1)
+    expect(w.statuses.filter(t => t?.startsWith('bus: watch'))).toEqual(['bus: watch reconnecting', 'bus: watch stopped; restarting'])
+  })
 })
 
 // Projects-desk's D26 (b), 2 Dec 2026, and the mod-ux repo's docs/turn-starts.md, "When a mod may start a turn":
