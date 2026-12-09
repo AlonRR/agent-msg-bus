@@ -1172,27 +1172,8 @@ async fn peers(
         Err(e) => return server_error(e),
     };
 
-    // A LIVE SOCKET IS PROOF OF MEMBERSHIP, and outranks the stored flag.
-    //
-    // The flag can be stale in a way that hides a working session: `promote` is an UPDATE, so it
-    // does nothing if the address is not in the registry yet. A session that subscribes *before* it
-    // registers therefore promotes nothing, and the `register` that follows inserts it as
-    // provisional — leaving it live, delivering messages, and absent from the roster. That happened
-    // to machine-a/machine-a.fixes, which reported it.
-    //
-    // The root error was deriving membership from stored state at all. This design's own rule is
-    // that liveness is socket state, not an inference; `peers` was ignoring the hub and trusting a
-    // flag. It now asks the hub, and repairs the flag on the way past so it stops being wrong.
     if !include_provisional {
-        if let Ok(all) = store.peers(true) {
-            for r in all {
-                if !regs.iter().any(|x| x.addr == r.addr) && st.hub.is_live(&r.addr) {
-                    let _ = store.promote(&r.addr);
-                    regs.push(r);
-                }
-            }
-            regs.sort_by(|a, b| a.addr.cmp(&b.addr));
-        }
+        promote_live_provisional(&st, &store, &mut regs);
     }
 
     // A LIVE SOCKET IS MEMBERSHIP EVEN WHEN NOTHING IN THE REGISTRY BACKS IT. The repair above can
@@ -1229,6 +1210,31 @@ async fn peers(
         })
         .collect();
     Json(PeersOut { live: st.hub.live(), known }).into_response()
+}
+
+/// Lists a live socket as a member even when the stored flag says provisional, and repairs the flag.
+fn promote_live_provisional(st: &AppState, store: &Store, regs: &mut Vec<Registration>) {
+    // A LIVE SOCKET IS PROOF OF MEMBERSHIP, and outranks the stored flag.
+    //
+    // The flag can be stale in a way that hides a working session: `promote` is an UPDATE, so it
+    // does nothing if the address is not in the registry yet. A session that subscribes *before* it
+    // registers therefore promotes nothing, and the `register` that follows inserts it as
+    // provisional — leaving it live, delivering messages, and absent from the roster. That happened
+    // to machine-a/machine-a.fixes, which reported it.
+    //
+    // The root error was deriving membership from stored state at all. This design's own rule is
+    // that liveness is socket state, not an inference; `peers` was ignoring the hub and trusting a
+    // flag. It now asks the hub, and repairs the flag on the way past so it stops being wrong.
+    let Ok(all) = store.peers(true) else {
+        return;
+    };
+    for r in all {
+        if !regs.iter().any(|x| x.addr == r.addr) && st.hub.is_live(&r.addr) {
+            let _ = store.promote(&r.addr);
+            regs.push(r);
+        }
+    }
+    regs.sort_by(|a, b| a.addr.cmp(&b.addr));
 }
 
 /// A refusal the caller can fix. Distinct from `server_error` so a deliberate "no" is never
