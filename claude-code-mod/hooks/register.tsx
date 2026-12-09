@@ -227,15 +227,20 @@ export function utcMs(ts: string): number | undefined {
   return ((days * 24 + h) * 60 + mi) * 60_000 + s * 1000 + ms
 }
 
+/** Each unit `age` shows: the age in seconds below which it is used, and the seconds it counts in. */
+const AGE_UNITS = [
+  { below: 60, secs: 1, name: 's' },
+  { below: 3600, secs: 60, name: 'm' },
+  { below: 48 * 3600, secs: 3600, name: 'h' },
+]
+
 /** How long ago `ts` was, in one short unit; empty when `ts` does not parse. */
 export function age(ts: string, now: number): string {
   const at = utcMs(ts)
   if (at === undefined) return ''
   const s = Math.max(0, Math.floor((now - at) / 1000))
-  if (s < 60) return `${s}s`
-  if (s < 3600) return `${Math.floor(s / 60)}m`
-  if (s < 48 * 3600) return `${Math.floor(s / 3600)}h`
-  return `${Math.floor(s / 86400)}d`
+  const unit = AGE_UNITS.find(u => s < u.below)
+  return unit === undefined ? `${Math.floor(s / 86400)}d` : `${Math.floor(s / unit.secs)}${unit.name}`
 }
 
 export function toastText(inbox: { addr: string; total: number; messages: { from: string; kind: string; subject: string }[] }): string {
