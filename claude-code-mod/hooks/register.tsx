@@ -627,12 +627,26 @@ async function begin($: EngineInterface, s: State, binary: unknown, intervalMs: 
 
 /** After a shell command that ran the bus CLI, read again: an `ack` should clear the count now. */
 function afterCommand($: EngineInterface, s: State, tool: string, command: unknown): void {
-  if (tool !== 'Bash' && tool !== 'PowerShell') return
-  if (typeof command !== 'string') return
-  const ran = busSubcommands(command)
-  if (ran.length === 0) return
-  if (ran.some(c => CHANGES_ADDRESS.has(c))) void reidentify($, s)
-  else void refresh($, s)
+  const ran = busCommandsRun(tool, command)
+  if (ran.length === 0) {
+    return
+  }
+  if (ran.some(c => CHANGES_ADDRESS.has(c))) {
+    void reidentify($, s)
+  } else {
+    void refresh($, s)
+  }
+}
+
+/** The bus subcommands a shell tool call ran: none for any other tool, or a call with no command text. */
+function busCommandsRun(tool: string, command: unknown): string[] {
+  if (tool !== 'Bash' && tool !== 'PowerShell') {
+    return []
+  }
+  if (typeof command !== 'string') {
+    return []
+  }
+  return busSubcommands(command)
 }
 
 /** A click on a header opens its body under it, a second click closes it. */
