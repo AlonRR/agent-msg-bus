@@ -1273,3 +1273,64 @@ describe('waking a warm session', () => {
     expect(w.files.get(LOG)).toBe('earlier lines\n')
   })
 })
+
+// A delivery receipt (kind `receipt`, made by the broker when mail someone sent with --receipt is acked)
+// wakes no one and stays off the band: it is not counted, not listed, and never starts a turn.
+describe('delivery receipts', () => {
+  const MIN = 60_000
+  const LOG = 'C:/P/plugins/data/agent-msg-bus-inbox/warm-wakes.jsonl'
+  const ENV = { CLAUDE_CONFIG_DIR: 'C:/P' }
+  const receipt = (n: number) => header(n, { kind: 'receipt', from: 'broker/receipt', subject: `receipt: ${n} acked` })
+  const request = (n: number) => header(n, { kind: 'request', from: 'machine-b/other' })
+
+  async function idle($: Engine, w: World): Promise<void> {
+    await start($, w)
+    await $.turn.start({ text: '', turnId: 'turn-1' })
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'turn-1', reason: 'answer' })
+    await w.clock.advance(0)
+  }
+
+  test('a receipt in the warm window starts no turn and writes no warm-wake line', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    await w.clock.advance(5 * MIN)
+    w.waiting = [receipt(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts).toEqual([])
+    expect(w.files.get(LOG)).toBe(undefined)
+  })
+
+  test('a receipt is no wake kind even when wakeKinds names it', { options: { wakeKinds: 'request,receipt' } }, async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [receipt(1)]
+    await w.clock.advance(MIN)
+    expect(w.prompts).toEqual([])
+  })
+
+  test('a request and a receipt wake for "1 request" only', async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    w.waiting = [receipt(1), request(2)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('1 unread on machine-a/repo (1 request)')
+    expect(w.prompts[0]).not.toContain('receipt')
+  })
+
+  test('the band count leaves receipts out', async ($, on) => {
+    const w = world(on)
+    w.waiting = [receipt(1), header(2), receipt(3)]
+    await start($, w)
+    expect(await bandHead($)).toContain('bus: 1 unread for machine-a/repo')
+    expect(w.toasts).toEqual(['bus: 1 unread for machine-a/repo · newest: machine-a/peer: subject 2'])
+  })
+
+  test('only receipts waiting: no row, no toast', async ($, on) => {
+    const w = world(on)
+    w.waiting = [receipt(1), receipt(2)]
+    await start($, w)
+    expect(await bandHead($)).toBe(undefined)
+    expect(w.toasts).toEqual([])
+  })
+})

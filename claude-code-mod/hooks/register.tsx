@@ -265,6 +265,22 @@ function isInbox(v: unknown): v is Inbox {
   return typeof o?.total === 'number' && typeof o.addr === 'string' && Array.isArray(o.messages)
 }
 
+/**
+ * The inbox with the broker's delivery receipts (kind `receipt`) taken out: they wake no one and stay
+ * off the band, so nothing downstream (the count, the list, any wake decision or wake prompt, the fyi
+ * limit) ever sees one. The broker's `total` counts them, so the receipts among the messages fetched
+ * are subtracted from it. When `total` is more than was fetched, the band can over-count by the
+ * receipts it did not fetch: the broker is not asked to leave them out.
+ */
+export function withoutReceipts(inbox: Inbox): Inbox {
+  const kept = inbox.messages.filter(m => m.kind.toLowerCase() !== 'receipt')
+  const dropped = inbox.messages.length - kept.length
+  if (dropped === 0) {
+    return inbox
+  }
+  return { addr: inbox.addr, total: Math.max(0, inbox.total - dropped), messages: kept }
+}
+
 function isMe(v: unknown): v is Me {
   const o = v as Partial<Me> | undefined
   return typeof o?.inbox === 'string' && o.inbox !== '' && typeof o.address === 'string'
@@ -361,18 +377,19 @@ async function readOnce($: EngineInterface, s: State): Promise<void> {
   }
   s.down = false
   $.ui.status(undefined)
-  const messages = listed ? inbox.messages : []
+  const shown = withoutReceipts(inbox)
+  const messages = listed ? shown.messages : []
   s.bodies = new Map(messages.map(m => [m.id, text(m.body)]))
   const headers: Header[] = messages.map(m => ({ id: m.id, ts: text(m.ts), from: m.from, kind: m.kind, subject: m.subject }))
-  const listing: Listed = { addr: inbox.addr, total: inbox.total, listed, messages: headers }
-  if (inbox.total > (s.last ?? 0)) $.ui.toast(toastText({ ...inbox, messages }))
-  s.last = inbox.total
+  const listing: Listed = { addr: shown.addr, total: shown.total, listed, messages: headers }
+  if (shown.total > (s.last ?? 0)) $.ui.toast(toastText({ ...shown, messages }))
+  s.last = shown.total
   await quietly(update($, inboxAtom, () => listing))
   // An acked message closes; an empty inbox folds the list, so new mail arrives as one row.
   const ids = new Set(headers.map(one => one.id))
   await quietly(update($, openedAtom, cur => (cur !== null && ids.has(cur.id) ? cur : null)))
-  if (inbox.total === 0) await quietly(update($, expandedAtom, () => false))
-  await wakeOnce($, s, inbox, listed)
+  if (shown.total === 0) await quietly(update($, expandedAtom, () => false))
+  await wakeOnce($, s, shown, listed)
 }
 
 const stamp = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
@@ -540,8 +557,12 @@ async function wakeOnce($: EngineInterface, s: State, inbox: Inbox, listed: bool
   }
   const r = await run($, s, ['read', s.me.inbox, '--unread', '--json', '--limit', String(WAKE_SCAN)])
   const more = r.ok && !r.truncated ? parse(r.stdout) : undefined
-  if (isInbox(more)) await wake($, s, inbox.addr, more.messages, more.total <= more.messages.length)
-  else await wake($, s, inbox.addr, inbox.messages, false)
+  if (!isInbox(more)) {
+    await wake($, s, inbox.addr, inbox.messages, false)
+    return
+  }
+  const rest = withoutReceipts(more)
+  await wake($, s, inbox.addr, rest.messages, rest.total <= rest.messages.length)
 }
 
 /** One read at a time. A request during a read runs one more read after it, not one each. */
