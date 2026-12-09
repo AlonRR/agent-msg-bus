@@ -486,6 +486,30 @@ describe('the band: click to see what is unread', () => {
     await ui.unmount()
   })
 
+  test('the age in one short unit: seconds, minutes, hours up to 47, then days; a bad stamp shows none', async ($, on) => {
+    const w = world(on)
+    const at = (id: string, ts: string): Header => ({ id, ts, from: 'machine-a/peer', kind: 'fyi', subject: id })
+    w.waiting = [
+      at('a-future', '2026-10-14T13:00:30.000Z'),
+      at('b-secs', '2026-10-14T12:59:30.000Z'),
+      at('c-mins', '2026-10-14T12:01:00.000Z'),
+      at('d-hours', '2026-10-12T14:00:00.000Z'),
+      at('e-days', '2026-10-12T12:00:00.000Z'),
+      at('f-junk', 'not a time'),
+    ]
+    await start($, w)
+    const ui = await band($)
+    await ui.press({ key: 'toggle' })
+    const text = async (id: string) => (await ui.find({ key: id }))?.text
+    expect(await text('a-future')).toBe(' 0s  machine-a/peer  a-future')
+    expect(await text('b-secs')).toBe('30s  machine-a/peer  b-secs')
+    expect(await text('c-mins')).toBe('59m  machine-a/peer  c-mins')
+    expect(await text('d-hours')).toBe('47h  machine-a/peer  d-hours')
+    expect(await text('e-days')).toBe(' 2d  machine-a/peer  e-days')
+    expect(await text('f-junk')).toBe('machine-a/peer  f-junk')
+    await ui.unmount()
+  })
+
   test('a survey holding the band: the mod gives way', async ($, on) => {
     const w = world(on)
     w.waiting = [header(1)]
