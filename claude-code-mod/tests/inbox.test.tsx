@@ -1231,6 +1231,36 @@ describe('waking a warm session', () => {
     expect(w.prompts[0]).toContain('1 unread on machine-a/repo (1 fyi)')
   })
 
+  test('an id that left the inbox is dropped from the record, with no wake: if it comes back it wakes', async ($, on) => {
+    const w = world(on, { 'woken:machine-a/repo': [request(1).id, request(9).id] }, ENV)
+    w.waiting = [request(1)]
+    await start($, w)
+    expect(w.prompts).toEqual([])
+    w.waiting = [request(1), request(9)]
+    await w.clock.advance(MIN)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain(request(9).id)
+    expect(w.prompts[0]).not.toContain(request(1).id)
+  })
+
+  test('idle for exactly the window is cold: an fyi does not wake', { options: { wakeAllWithinMinutes: 10 } }, async ($, on) => {
+    const w = world(on, {}, ENV)
+    await idle($, w)
+    await w.clock.advance(10 * MIN)
+    w.waiting = [fyi(1)]
+    await $.tool.call({ tool: 'Bash', command: 'agent-msg-bus read machine-a/repo' })
+    await w.clock.advance(0)
+    expect(w.prompts).toEqual([])
+  })
+
+  test('a turn end stamped in the future is no idle time: the log says 0 minutes, not a negative', async ($, on) => {
+    const w = world(on, { ['turnEnd:' + SID]: NOW + 5 * MIN }, ENV)
+    w.waiting = [fyi(1)]
+    await start($, w)
+    expect(w.prompts.length).toBe(1)
+    expect(JSON.parse((w.files.get(LOG) ?? '').trim())).toMatchObject({ idle_min: 0 })
+  })
+
   test('not interactive and warm: never woken, any kind', async ($, on) => {
     const w = world(on, { ['turnEnd:' + SID]: NOW }, ENV)
     w.waiting = [fyi(1), request(2)]
