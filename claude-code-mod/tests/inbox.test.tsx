@@ -510,6 +510,30 @@ describe('the band: click to see what is unread', () => {
     await ui.unmount()
   })
 
+  test('the age truncates, never rounds, and a unit starts exactly at its edge', async ($, on) => {
+    const w = world(on)
+    const at = (id: string, ts: string): Header => ({ id, ts, from: 'machine-a/peer', kind: 'fyi', subject: id })
+    w.waiting = [
+      at('a-edge', '2026-10-14T12:59:00.000Z'),
+      at('b-half', '2026-10-14T12:59:29.500Z'),
+      at('c-almost', '2026-10-14T12:59:00.500Z'),
+      at('d-days', '2026-10-11T22:36:00.000Z'),
+    ]
+    await start($, w)
+    const ui = await band($)
+    await ui.press({ key: 'toggle' })
+    const text = async (id: string) => (await ui.find({ key: id }))?.text
+    // 60 s is a minute, not "60s".
+    expect(await text('a-edge')).toBe(' 1m  machine-a/peer  a-edge')
+    // 30.5 s is 30 s, not 31.
+    expect(await text('b-half')).toBe('30s  machine-a/peer  b-half')
+    // 59.5 s stays seconds: rounded up it would read as a minute.
+    expect(await text('c-almost')).toBe('59s  machine-a/peer  c-almost')
+    // 2.6 days is 2d, not 3d.
+    expect(await text('d-days')).toBe(' 2d  machine-a/peer  d-days')
+    await ui.unmount()
+  })
+
   test('a survey holding the band: the mod gives way', async ($, on) => {
     const w = world(on)
     w.waiting = [header(1)]
