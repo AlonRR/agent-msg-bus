@@ -942,6 +942,25 @@ describe('watch mode', () => {
     expect(reads(w)).toBe(1)
     expect(w.statuses.filter(t => t?.startsWith('bus: watch'))).toEqual(['bus: watch reconnecting', 'bus: watch stopped; restarting'])
   })
+
+  test('a null line does not end the stream: the message after it still reads', WATCH, async ($, on) => {
+    const w = world(on)
+    watching(on, w, [['null\n' + message(1)]])
+    await start($, w)
+    expect(reads(w)).toBe(1)
+    await w.clock.advance(1_000)
+    expect(reads(w)).toBe(2)
+  })
+
+  test('a frame whose _watch is not a string is a message line: it reads and says nothing', WATCH, async ($, on) => {
+    const w = world(on)
+    watching(on, w, [[JSON.stringify({ _watch: 5 }) + '\n']])
+    await start($, w)
+    expect(reads(w)).toBe(1)
+    await w.clock.advance(1_000)
+    expect(reads(w)).toBe(2)
+    expect(w.statuses.filter(t => t?.startsWith('bus: watch'))).toEqual(['bus: watch stopped; restarting'])
+  })
 })
 
 // Projects-desk's D26 (b), 2 Dec 2026, and the mod-ux repo's docs/turn-starts.md, "When a mod may start a turn":
