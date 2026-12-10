@@ -840,6 +840,30 @@ describe('after the session runs the bus CLI', () => {
     expect(w.runs.at(-1)?.[2]).toBe('machine-a/repo.review')
   })
 
+  test('unpin, register and migrate ask for the address again too', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    let asked = whoamis(w)
+    for (const command of [
+      'agent-msg-bus unpin machine-a/repo.review',
+      'agent-msg-bus register machine-a/repo --machine machine-a',
+      'agent-msg-bus migrate machine-a/repo.0123abcd machine-a/repo',
+    ]) {
+      await $.tool.call({ tool: 'Bash', command })
+      await w.clock.advance(0)
+      expect(whoamis(w), command).toBe(asked + 1)
+      asked += 1
+    }
+  })
+
+  test('one command that changes the address among others asks for it again', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await $.tool.call({ tool: 'Bash', command: 'agent-msg-bus ack machine-a/repo x && agent-msg-bus pin machine-a/repo.review' })
+    await w.clock.advance(0)
+    expect(whoamis(w)).toBe(2)
+  })
+
   test('a pin does not hold up its own command while whoami runs', async ($, on) => {
     const w = world(on)
     await start($, w)
