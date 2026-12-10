@@ -22,6 +22,25 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Added
+
+- **Signed senders** (design: `docs/signed-senders.md`). `serve --keys <file>` names a JSON file of
+  address to Ed25519 public key (64 hex), read once at start and settable by nothing on the wire.
+  A `/send`, `/replace`, `/withdraw` or `/timer` that carries `sig` and `signed_at` is verified: a
+  timestamp more than 120 s from the broker's clock is refused, so is a signature already seen in
+  the window (in-memory seen-set), and so is one that does not verify or is for an address with no
+  key (all 403, naming the reason). A verified message is stored with `signed_by`; a replacement
+  never inherits it; a timer carries it to the message it becomes. `read` prints `verified` beside
+  the sender and `--json` carries `signed_by` only when set. The encoding that is signed is in
+  `docs/usage.md`.
+- **`--sign-key <file>`** (env `AMB_SIGN_KEY`) signs `send`, `send --replaces`, `withdraw`, held
+  sends and `remind`. **`key new --out <file>`** writes a private key (never overwriting) and prints
+  the public key; **`key public <file>`** prints it again.
+- `messages.signed_by` and `timers.signed_by` columns, added in place to an existing database.
+- Open (D53): an UNSIGNED request for a keyed address is, for now, accepted and stored unmarked.
+  The decision is one function in `src/server.rs`, `unsigned_for_keyed_address`.
+- Dependencies: `ed25519-dalek` 2 and `getrandom` 0.3.
+
 ## [0.4.42] — 2026-12-10
 
 ### Added

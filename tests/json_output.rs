@@ -106,6 +106,18 @@ async fn read_unread_json_gives_the_total_and_the_messages_oldest_first() {
     assert!(msgs[0]["ts"].as_str().is_some_and(|s| !s.is_empty()), "no ts to give an age by: {v}");
 }
 
+/// A message's JSON is a contract. `signed_by` is added only when the broker verified a signature,
+/// so a consumer written before signing sees exactly the fields it always did.
+#[tokio::test]
+async fn an_unsigned_messages_json_has_exactly_the_fields_it_always_had() {
+    let b = broker().await;
+    inbox_with(&b, 1).await;
+    let v = json(&run(&b, &b.home, &["read", "machine-a/inbox", "--unread", "--json"]).await);
+    let mut keys: Vec<&str> = v["messages"][0].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["body", "from", "id", "kind", "reply_to", "subject", "to", "ts"], "{v}");
+}
+
 #[tokio::test]
 async fn read_unread_json_with_limit_zero_is_a_count_alone() {
     let b = broker().await;

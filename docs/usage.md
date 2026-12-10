@@ -433,6 +433,75 @@ agent-msg-bus send --from <me> --to <them> --subject "..." --receipt         # a
   404 on them and the client says so. Old clients are unaffected: a withdrawn message is hidden on
   the broker, and the new JSON fields appear only on messages that have them.
 
+## Signed senders: mail that must be believed for who sent it
+
+A token belongs to a machine, so any process on that machine that can read the client's config can
+send under any of that machine's addresses. For most mail that does not matter. For mail a session
+may act on as if the owner had typed it, the broker can hold a **public key** for an address, and a
+sender that proves it holds the matching private key has its message stored with `signed_by` set.
+The design and what it does and does not prove are in [signed-senders.md](signed-senders.md): the
+private key must sit in an operating-system account of its own, which ordinary sessions cannot read.
+
+```bash
+agent-msg-bus key new --out <private key file>      # as the signing account; prints the PUBLIC key
+agent-msg-bus key public <private key file>         # print the public key again
+agent-msg-bus serve ... --keys <keys file>          # the broker's side
+agent-msg-bus --sign-key <private key file> send --from <keyed address> --to <them> --subject "..."
+```
+
+- **The broker's keys file** is JSON, address to public key, read once when `serve` starts:
+  `{"machine-a/relay": "<64 hex characters>"}`. It is the broker operator's, edited by hand and the
+  broker restarted; nothing sent to the broker can add, change or remove a key. Without `--keys` no
+  address is keyed and nothing changes. A bad entry stops the start, naming the address. The key is
+  the 32-byte Ed25519 public key as 64 hex characters (either case).
+- **The private key file** holds the 32-byte Ed25519 seed as 64 hex characters and a newline.
+  `key new` creates it, refusing to overwrite one that exists, and prints only the public key on
+  stdout. On Unix it is created `0600`; on Windows it takes the folder's permissions, so make the
+  folder the signing account's alone. Run `key new` yourself, as that account: it is the one step
+  no session should do. `--sign-key` (or `AMB_SIGN_KEY`) names the file; it signs `send`,
+  `send --replaces`, `withdraw`, `send --at/--in` and `remind`, each time with the time it is made.
+- **On the wire** a signed request to `/send`, `/replace`, `/withdraw` or `/timer` carries two more
+  JSON fields: `signed_at`, Unix seconds as an integer, and `sig`, the 64-byte Ed25519 signature as
+  128 hex characters. Both or neither (400 otherwise).
+- **What is signed** is this byte string, so another client can make it. First the 31 ASCII bytes of
+  `agent-msg-bus signed request v1` and then a NUL byte (0x00), 32 bytes in all. Then these twelve
+  values in this order, each as a 4-byte big-endian length and then that many UTF-8 bytes (no
+  separator, so one value cannot run into the next):
+  1. the route: `send`, `replace`, `withdraw` or `timer`
+  2. `from`  3. `to`  4. `kind`  5. `subject`  6. `body`  7. `reply_to`
+  8. the receipt flag: `1` if `receipt` was asked for, else `0`
+  9. the id being replaced (`replaces`) or withdrawn (`id`)
+  10. a timer's `at`, exactly as sent
+  11. a timer's `in_secs`, in decimal
+  12. `signed_at`, in decimal
+
+  A value a route does not have is the empty string (length 0). The values are the ones in the
+  request after defaults: a `/send` with no `kind` field is signed as kind `fyi`; the client always
+  sends and signs every field. The route is signed so a `send` signature cannot be replayed as a
+  `timer` or a `withdraw`. The signature is plain Ed25519 (RFC 8032) over those bytes, verified
+  strictly.
+- **The broker checks, in this order**: the address has a key (a signature for an address with
+  none is a 403 naming it); `signed_at` is within 120 seconds of the broker's clock either way (403
+  "clock"); the signature verifies (403 "does not verify"); and it has not been used already
+  (403 "already used"). Only a valid signature is remembered, in memory, for the window: a broker
+  restart forgets them, so a request captured just before a restart can be replayed once, inside the
+  window, after it. A signature is spent by the request it was sent with even if that request is
+  then refused for another reason (409 acked, say): sign afresh for each attempt. The clock check
+  needs the signer's clock to be right; the broker's clock is the reference.
+- **The mark.** A message stored from a request that verified gets `signed_by` = the address. `read`
+  and `read --unread` print `verified (<address>)` after the sender's line, and `--json` carries
+  `"signed_by"` only on such messages, so a consumer written before signing sees no new field. A
+  replacement is verified on its own request and never inherits its predecessor's mark; a timer
+  carries the mark of the request that set it onto the message it becomes. A withdraw, which stores
+  nothing, is verified and answered like any other.
+- **Unsigned requests for a keyed address (open decision D53).** Today they are accepted and the
+  message is stored WITHOUT the mark, so it does not look verified; the other choice is to refuse
+  them with a 403. That is decided in one place in the broker (`unsigned_for_keyed_address` in
+  `src/server.rs`) and applies to all four routes, withdraw and replace included, until the owner
+  chooses. Until then a keyed address's mail is trustworthy only where it is marked `verified`.
+- **Needs** a broker that understands the fields. An older broker ignores them and stores the message
+  unmarked; the client does not check, so for mail that must be believed, look for the mark.
+
 ---
 
 ## Troubleshooting

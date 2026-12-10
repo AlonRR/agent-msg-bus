@@ -396,6 +396,7 @@ fn a_database_from_before_the_columns_existed_is_upgraded_in_place() {
     let pending = s.pending_for("machine-a/r").unwrap();
     assert_eq!(pending.len(), 1, "the old row is lost or hidden");
     assert!(pending[0].withdrawn_at.is_none() && pending[0].replaces.is_none());
+    assert!(pending[0].signed_by.is_none(), "an old row reads as unsigned");
     // The new operations work on the old row.
     assert_eq!(s.withdraw(&pending[0].id, "machine-a/s").unwrap(), Ok(true));
     assert!(s.pending_for("machine-a/r").unwrap().is_empty());

@@ -36,8 +36,29 @@ struct Cli {
     #[arg(long, global = true, env = "AMB_CA_FILE", default_value = "")]
     ca_file: String,
 
+    /// Private key file (64 hex characters) to sign with: `send`, `send --replaces`, `withdraw` and
+    /// held sends and reminders are signed, so a broker that holds the matching public key for the
+    /// `--from` address marks them verified. Env: AMB_SIGN_KEY. Make one with `key new`.
+    #[arg(long, global = true, env = "AMB_SIGN_KEY", value_name = "FILE")]
+    sign_key: Option<String>,
+
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Make a private key for an address that must be believed, and print its PUBLIC key.
+    ///
+    /// Run it as the operating-system account that will sign, so the file is that account's alone:
+    /// the proof is only as good as who can read the file. The public key (stdout) goes in the
+    /// broker's `--keys` file by hand. Refuses to overwrite an existing file.
+    New {
+        #[arg(long)]
+        out: String,
+    },
+    /// Print the public key of a private key file.
+    Public { key: String },
 }
 
 #[derive(Subcommand)]
@@ -60,12 +81,23 @@ enum Cmd {
         /// sender; `enforce` refuses it with a 403. A token's machine is its key in the tokens file.
         #[arg(long, value_enum, default_value = "warn")]
         token_binding: Binding,
+        /// JSON file of {"address": "<64 hex characters: that address's Ed25519 public key>"}. A
+        /// request for an address listed here that carries a valid signature is stored marked
+        /// `signed_by`. Read once, at start; no request can add or change a key. Absent: no address
+        /// is keyed. See docs/signed-senders.md.
+        #[arg(long)]
+        keys: Option<String>,
         /// How often to sweep aged-out provisional registrations. 0 disables the sweeper.
         #[arg(long, default_value_t = 30)]
         sweep_minutes: u64,
         /// Provisional registrations older than this, with no live socket, are forgotten.
         #[arg(long, default_value_t = 6)]
         provisional_hours: i64,
+    },
+    /// Keys for signed senders. Run by a person, never by a session.
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
     },
     /// Claim an address.
     Register {
@@ -565,6 +597,43 @@ fn resolve_conn(cli: &Cli) -> (String, String, String) {
     (url, token, ca_file)
 }
 
+/// `key new` and `key public`: no broker is contacted.
+fn key_command(cmd: &KeyCmd) {
+    let result: Result<(), String> = match cmd {
+        KeyCmd::New { out } => (|| {
+            let key = agent_msg_bus::sign::new_key()?;
+            let mut opts = std::fs::OpenOptions::new();
+            // `create_new`: never overwrite a key, which would lock a signer out of its address.
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(out).map_err(|e| format!("cannot create {out}: {e}"))?;
+            std::io::Write::write_all(
+                &mut f,
+                format!("{}\n", agent_msg_bus::sign::to_hex(&key.to_bytes())).as_bytes(),
+            )
+            .map_err(|e| format!("cannot write {out}: {e}"))?;
+            // The public key alone goes to stdout, so it can be captured and put in the broker's keys file.
+            println!("{}", agent_msg_bus::sign::public_hex(&key));
+            eprintln!(
+                "agent-msg-bus: private key written to {out}. Only the account that signs may be able \
+                 to read it; it is not protected by anything else. Put the public key above in the \
+                 broker's keys file under the address, by hand."
+            );
+            Ok(())
+        })(),
+        KeyCmd::Public { key } => agent_msg_bus::sign::load_key(key)
+            .map(|k| println!("{}", agent_msg_bus::sign::public_hex(&k))),
+    };
+    if let Err(e) = result {
+        eprintln!("agent-msg-bus: {e}");
+        std::process::exit(1);
+    }
+}
+
 /// The client for a CLI command. An unusable `ca_file` ends the command here, naming the file,
 /// rather than surfacing later as a certificate error that names nothing.
 fn cli_client(url: &str, token: &str, ca_file: &str) -> Client {
@@ -585,6 +654,7 @@ fn main() {
             tokens,
             insecure_no_auth,
             token_binding,
+            keys,
             sweep_minutes,
             provisional_hours,
         } => {
@@ -594,6 +664,7 @@ fn main() {
                 tokens.as_deref(),
                 insecure_no_auth,
                 token_binding,
+                keys.as_deref(),
                 sweep_minutes,
                 provisional_hours,
             )
@@ -623,6 +694,7 @@ fn main() {
             let target = JobTarget::Watch { pid, file: file.as_deref() };
             std::process::exit(job_run(&cli, to, from.as_deref(), name.as_deref(), pattern.as_deref(), every.as_deref(), tail, target))
         }
+        Cmd::Key { ref cmd } => key_command(cmd),
         Cmd::Update { ref from, ref to, dry_run, force } => {
             update(from.as_deref(), to.as_deref(), dry_run, force)
         }
@@ -854,7 +926,12 @@ fn status_line(v: &serde_json::Value, json: bool) -> String {
 fn print_message(m: &agent_msg_bus::store::Message) {
     println!("{}", "=".repeat(76));
     println!("id      : {}", m.id);
-    println!("from    : {}  ->  {}   [{}]", m.from, m.to, m.kind);
+    match &m.signed_by {
+        // The broker verified a signature from this address's key. Said beside the sender, and only
+        // from the field the broker set: never from anything in the text.
+        Some(by) => println!("from    : {}  ->  {}   [{}]   verified ({by})", m.from, m.to, m.kind),
+        None => println!("from    : {}  ->  {}   [{}]", m.from, m.to, m.kind),
+    }
     println!("ts      : {}", m.ts);
     if let Some(old) = &m.replaces {
         println!("note    : replaces {old}");
@@ -1066,12 +1143,14 @@ async fn relay(listen: &str, broker: &str, token: &str, ca_file: &str) {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     listen: &str,
     db: &str,
     tokens: Option<&str>,
     insecure: bool,
     binding: Binding,
+    keys: Option<&str>,
     sweep_minutes: u64,
     provisional_hours: i64,
 ) {
@@ -1107,6 +1186,27 @@ async fn serve(
             eprintln!("  or --insecure-no-auth if you really mean to run it open.");
             std::process::exit(1);
         }
+    };
+
+    // A keys file that cannot be loaded ends the start, naming the address: a broker must not run
+    // with an address it was told to protect quietly unprotected.
+    let auth = match keys {
+        None => auth,
+        Some(path) => match agent_msg_bus::sign::Signers::from_file(path) {
+            Ok(signers) => {
+                eprintln!(
+                    "agent-msg-bus: signed senders: {} keyed address(es) from {path}. A valid \
+                     signature marks a message `signed_by`; an unsigned request for one is stored \
+                     unmarked.",
+                    signers.len()
+                );
+                auth.with_signers(signers)
+            }
+            Err(e) => {
+                eprintln!("agent-msg-bus: {e}");
+                std::process::exit(1);
+            }
+        },
     };
 
     let store = match Store::open(db) {
@@ -1204,7 +1304,17 @@ fn interval_secs(s: &str) -> u64 {
 
 fn run_client(cli: &Cli) {
     let (url, token, ca_file) = resolve_conn(cli);
-    let c = cli_client(&url, &token, &ca_file);
+    let mut c = cli_client(&url, &token, &ca_file);
+    if let Some(path) = &cli.sign_key {
+        match agent_msg_bus::sign::load_key(path) {
+            Ok(key) => c = c.with_signing_key(key),
+            Err(e) => {
+                eprintln!("agent-msg-bus: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let c = c;
     let result: Result<(), Box<dyn std::error::Error>> = match &cli.cmd {
         Cmd::Register { addr, session_id, machine, repo, cwd, pid } => c
             .register(addr, session_id, machine, repo, cwd, *pid)
@@ -1507,7 +1617,7 @@ fn run_client(cli: &Cli) {
             })
             .map_err(Into::into),
         Cmd::SubUrl { addr } => c.sub_url(addr).map(|u| println!("{u}")).map_err(Into::into),
-        Cmd::Serve { .. } | Cmd::Relay { .. } | Cmd::SessionStart | Cmd::Whoami { .. } | Cmd::Job { .. }
+        Cmd::Serve { .. } | Cmd::Key { .. } | Cmd::Relay { .. } | Cmd::SessionStart | Cmd::Whoami { .. } | Cmd::Job { .. }
         | Cmd::Watch { .. } | Cmd::Update { .. } | Cmd::SelfUpdate { .. } => {
             unreachable!("handled in main")
         }

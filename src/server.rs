@@ -261,6 +261,12 @@ pub struct SendBody {
     /// sender one message of kind `receipt`. A broker that predates it ignores the field.
     #[serde(default)]
     pub receipt: bool,
+    /// Signed senders: the hex Ed25519 signature over this request, and the Unix time (seconds) it
+    /// was made at. Both or neither. See `crate::sign` and docs/usage.md.
+    #[serde(default)]
+    pub sig: Option<String>,
+    #[serde(default)]
+    pub signed_at: Option<i64>,
 }
 
 fn default_kind() -> String {
@@ -285,6 +291,61 @@ fn forged_receipt(from: &str, kind: &str) -> Option<Response> {
     None
 }
 
+// ---- signed senders ---------------------------------------------------------
+
+/// Why a request was refused over its signature: the status, and the reason in words.
+struct SigRefusal(StatusCode, String);
+
+impl SigRefusal {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({"error": self.1}))).into_response()
+    }
+}
+
+/// The address whose key verified this request, `Ok(None)` when it is not signed, or the refusal.
+///
+/// A request that carries a signature is always checked, whatever its address: one for an address
+/// with no key is refused naming it, so a client that was told to sign never believes it did. A
+/// bad signature for a keyed address is a 403 with the reason. Both `sig` and `signed_at` or
+/// neither (400). Called after the token binding, before anything is stored.
+fn check_signature(
+    st: &AppState,
+    f: &crate::sign::Fields,
+    sig: Option<&str>,
+    signed_at: Option<i64>,
+) -> Result<Option<String>, SigRefusal> {
+    let signers = st.auth.signers();
+    match (sig, signed_at) {
+        (Some(sig), Some(at)) => {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            match signers.verify(f, sig, at, now) {
+                Ok(()) => Ok(Some(f.from.to_string())),
+                Err(why) => {
+                    eprintln!("agent-msg-bus: signature refused on /{} for {}: {why}", f.route, f.from);
+                    Err(SigRefusal(StatusCode::FORBIDDEN, why))
+                }
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            Err(SigRefusal(
+                StatusCode::BAD_REQUEST,
+                "a signed request carries both `sig` and `signed_at`, or neither".into(),
+            ))
+        }
+        (None, None) if signers.is_keyed(f.from) => unsigned_for_keyed_address(f),
+        (None, None) => Ok(None),
+    }
+}
+
+/// D53 (open, 10 Dec 2026): what to do with a request that does NOT carry a signature, for an
+/// address the broker holds a key for. Today it is let through and stored UNMARKED (`Ok(None)`):
+/// it does not look verified, and nothing is refused. The alternative is to refuse it:
+/// `Err(SigRefusal(StatusCode::FORBIDDEN, "<address> must sign its requests".into()))`. This is the one place that decides; it
+/// applies alike to /send, /replace, /withdraw and /timer. Changing it is the owner's call.
+fn unsigned_for_keyed_address(_f: &crate::sign::Fields) -> Result<Option<String>, SigRefusal> {
+    Ok(None)
+}
+
 async fn send(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -303,6 +364,25 @@ async fn send(
         Ok(w) => w,
         Err(why) => return forbidden(&why),
     };
+    let signed_by = match check_signature(
+        &st,
+        &crate::sign::Fields {
+            route: "send",
+            from: &b.from,
+            to: &b.to,
+            kind: &b.kind,
+            subject: &b.subject,
+            body: &b.body,
+            reply_to: &b.reply_to,
+            receipt: b.receipt,
+            ..Default::default()
+        },
+        b.sig.as_deref(),
+        b.signed_at,
+    ) {
+        Ok(by) => by,
+        Err(refused) => return refused.into_response(),
+    };
     let nm = NewMessage {
         from: b.from,
         to: b.to,
@@ -317,7 +397,7 @@ async fn send(
     // that no longer exists anywhere if the write then failed.
     let stored = {
         let store = st.store.lock().unwrap();
-        let sent = if b.receipt { store.send_receipted(&nm) } else { store.send(&nm) };
+        let sent = store.send_signed(&nm, b.receipt, signed_by.as_deref());
         match sent {
             Ok(id) => match store.by_id(&id) {
                 Ok(Some(m)) => m,
@@ -494,6 +574,12 @@ pub struct TimerBody {
     pub at: Option<String>,
     #[serde(default)]
     pub in_secs: Option<u64>,
+    /// Signed senders: the hex Ed25519 signature over this request, and the Unix time (seconds) it
+    /// was made at. Both or neither. See `crate::sign` and docs/usage.md.
+    #[serde(default)]
+    pub sig: Option<String>,
+    #[serde(default)]
+    pub signed_at: Option<i64>,
 }
 
 /// Hold a message until a time. A route of its own rather than a field on `/send`: a broker that
@@ -515,6 +601,27 @@ async fn set_timer(
     let warning = match bind(&st, bearer.as_deref(), "timer", &[&b.from]) {
         Ok(w) => w,
         Err(why) => return forbidden(&why),
+    };
+    let in_secs = b.in_secs.map(|s| s.to_string()).unwrap_or_default();
+    let signed_by = match check_signature(
+        &st,
+        &crate::sign::Fields {
+            route: "timer",
+            from: &b.from,
+            to: &b.to,
+            kind: &b.kind,
+            subject: &b.subject,
+            body: &b.body,
+            reply_to: &b.reply_to,
+            at: b.at.as_deref().unwrap_or_default(),
+            in_secs: &in_secs,
+            ..Default::default()
+        },
+        b.sig.as_deref(),
+        b.signed_at,
+    ) {
+        Ok(by) => by,
+        Err(refused) => return refused.into_response(),
     };
     let now = time::OffsetDateTime::now_utc();
     let due = match due_at(b.at.as_deref(), b.in_secs, now) {
@@ -543,7 +650,7 @@ async fn set_timer(
             nm.to
         )
     });
-    match store.set_timer(&nm, &due_ts, now) {
+    match store.set_timer_signed(&nm, &due_ts, now, signed_by.as_deref()) {
         Ok(id) => reply(serde_json::json!({"id": id, "due": due_ts, "recipient_known": known, "note": note}), warning),
         Err(e) => server_error(e),
     }
@@ -660,6 +767,12 @@ pub struct WithdrawBody {
     /// The address that sent the message; the token binding covers it as it does for `/send`.
     pub from: String,
     pub id: String,
+    /// Signed senders: the hex Ed25519 signature over this request, and the Unix time (seconds) it
+    /// was made at. Both or neither. See `crate::sign` and docs/usage.md.
+    #[serde(default)]
+    pub sig: Option<String>,
+    #[serde(default)]
+    pub signed_at: Option<i64>,
 }
 
 /// Take back a message its recipient has not acked. Only by the address that sent it. Asking again
@@ -678,6 +791,14 @@ async fn withdraw(
         Ok(w) => w,
         Err(why) => return forbidden(&why),
     };
+    if let Err(refused) = check_signature(
+        &st,
+        &crate::sign::Fields { route: "withdraw", from: &b.from, target: &b.id, ..Default::default() },
+        b.sig.as_deref(),
+        b.signed_at,
+    ) {
+        return refused.into_response();
+    }
     let done = st.store.lock().unwrap().withdraw(&b.id, &b.from);
     match done {
         Ok(Ok(newly)) => reply(serde_json::json!({"withdrawn": b.id, "already": !newly}), warning),
@@ -716,10 +837,32 @@ async fn replace(
         Ok(w) => w,
         Err(why) => return forbidden(&why),
     };
+    // Verified afresh: the new message is marked by THIS request's signature or not at all, never
+    // by the message it replaces.
+    let signed_by = match check_signature(
+        &st,
+        &crate::sign::Fields {
+            route: "replace",
+            from: &m.from,
+            to: &m.to,
+            kind: &m.kind,
+            subject: &m.subject,
+            body: &m.body,
+            reply_to: &m.reply_to,
+            receipt: m.receipt,
+            target: &b.replaces,
+            ..Default::default()
+        },
+        m.sig.as_deref(),
+        m.signed_at,
+    ) {
+        Ok(by) => by,
+        Err(refused) => return refused.into_response(),
+    };
     let nm = NewMessage { from: m.from, to: m.to, kind: m.kind, subject: m.subject, body: m.body, reply_to: m.reply_to };
     let stored = {
         let store = st.store.lock().unwrap();
-        let made = match store.replace(&b.replaces, &nm, m.receipt) {
+        let made = match store.replace_signed(&b.replaces, &nm, m.receipt, signed_by.as_deref()) {
             Ok(made) => made,
             Err(e) => return server_error(e),
         };

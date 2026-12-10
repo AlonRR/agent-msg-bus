@@ -15,6 +15,8 @@ pub struct Client {
     token: String,
     agent: ureq::Agent,
     timeout: Duration,
+    /// When set, `send`, `replace`, `withdraw` and timers are signed with it. See `crate::sign`.
+    signer: Option<ed25519_dalek::SigningKey>,
 }
 
 #[derive(Debug)]
@@ -118,6 +120,7 @@ impl Client {
             token: token.to_string(),
             agent: ureq::AgentBuilder::new().timeout(timeout).build(),
             timeout,
+            signer: None,
         }
     }
 
@@ -133,6 +136,7 @@ impl Client {
             token: token.to_string(),
             agent: ureq::AgentBuilder::new().timeout(timeout).tls_config(tls).build(),
             timeout,
+            signer: None,
         }
     }
 
@@ -146,6 +150,23 @@ impl Client {
     ) -> Result<Client, String> {
         let ca = (!ca_file.is_empty()).then(|| std::path::Path::new(ca_file));
         Ok(Client::with_tls(base, token, timeout, crate::tls::client_config(ca)?))
+    }
+
+    /// Sign what this client sends that a keyed address needs signed: `/send`, `/replace`,
+    /// `/withdraw` and `/timer`. A request is signed afresh each time, with the time it is made.
+    pub fn with_signing_key(self, key: ed25519_dalek::SigningKey) -> Client {
+        Client { signer: Some(key), ..self }
+    }
+
+    /// `body` with `sig` and `signed_at` added, when this client holds a key. The fields signed are
+    /// the ones the request carries, so it is built from the same values as `body`.
+    fn signed(&self, mut body: serde_json::Value, f: &crate::sign::Fields) -> serde_json::Value {
+        if let Some(key) = &self.signer {
+            let at = time::OffsetDateTime::now_utc().unix_timestamp();
+            body["signed_at"] = at.into();
+            body["sig"] = crate::sign::sign(key, f, at).into();
+        }
+        body
     }
 
     fn post(&self, path: &str, body: serde_json::Value) -> Result<serde_json::Value, ClientError> {
@@ -274,6 +295,20 @@ impl Client {
         if receipt {
             msg["receipt"] = true.into();
         }
+        let msg = self.signed(
+            msg,
+            &crate::sign::Fields {
+                route: "send",
+                from,
+                to,
+                kind,
+                subject,
+                body,
+                reply_to,
+                receipt,
+                ..Default::default()
+            },
+        );
         let v = self.post("/send", msg)?;
         if receipt && v.get("receipt").and_then(|x| x.as_bool()) != Some(true) {
             eprintln!("agent-msg-bus: this broker does not send receipts: none will arrive for this message");
@@ -289,7 +324,11 @@ impl Client {
     /// Take back message `id`, which `from` sent and its recipient has not acked. `Ok(true)` when it
     /// was withdrawn now, `Ok(false)` when it already was.
     pub fn withdraw(&self, from: &str, id: &str) -> Result<bool, ClientError> {
-        let v = editable_route(self.post("/withdraw", serde_json::json!({"from": from, "id": id})))?;
+        let body = self.signed(
+            serde_json::json!({"from": from, "id": id}),
+            &crate::sign::Fields { route: "withdraw", from, target: id, ..Default::default() },
+        );
+        let v = editable_route(self.post("/withdraw", body))?;
         Ok(!v.get("already").and_then(|x| x.as_bool()).unwrap_or(false))
     }
 
@@ -307,13 +346,25 @@ impl Client {
         replaces: &str,
         receipt: bool,
     ) -> Result<String, ClientError> {
-        let v = editable_route(self.post(
-            "/replace",
+        let msg = self.signed(
             serde_json::json!({
                 "from": from, "to": to, "kind": kind, "subject": subject, "body": body,
                 "reply_to": reply_to, "replaces": replaces, "receipt": receipt
             }),
-        ))?;
+            &crate::sign::Fields {
+                route: "replace",
+                from,
+                to,
+                kind,
+                subject,
+                body,
+                reply_to,
+                receipt,
+                target: replaces,
+                ..Default::default()
+            },
+        );
+        let v = editable_route(self.post("/replace", msg))?;
         if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
             eprintln!("agent-msg-bus: {note}");
         }
@@ -445,13 +496,26 @@ impl Client {
         at: Option<&str>,
         in_secs: Option<u64>,
     ) -> Result<(String, String), ClientError> {
-        let v = self.post(
-            "/timer",
+        let in_secs_text = in_secs.map(|s| s.to_string()).unwrap_or_default();
+        let msg = self.signed(
             serde_json::json!({
                 "from": from, "to": to, "kind": kind, "subject": subject, "body": body,
                 "reply_to": reply_to, "at": at, "in_secs": in_secs
             }),
+            &crate::sign::Fields {
+                route: "timer",
+                from,
+                to,
+                kind,
+                subject,
+                body,
+                reply_to,
+                at: at.unwrap_or_default(),
+                in_secs: &in_secs_text,
+                ..Default::default()
+            },
         );
+        let v = self.post("/timer", msg);
         let v = timers_route(v)?;
         if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
             eprintln!("agent-msg-bus: {note}");

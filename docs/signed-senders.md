@@ -1,6 +1,6 @@
 # Signed senders: design
 
-Status: design, not built. Decided: a sender that must be trusted signs from an operating-system
+Status: built except the inbox mod's side (D53 open). Decided: a sender that must be trusted signs from an operating-system
 account of its own (D47 (a), 10 Dec 2026).
 
 ## The problem

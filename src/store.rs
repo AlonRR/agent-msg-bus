@@ -44,6 +44,11 @@ pub struct Message {
     /// The id of the message this one replaced. Absent unless it is a replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// The address whose key verified this message's signature. Absent unless it was verified, so a
+    /// reader that never heard of signing sees the shape it always did. Set only by the broker, on
+    /// the request that made the message; a replacement is never given its predecessor's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
 }
 
 /// What `row_sent_by` found.
@@ -65,6 +70,7 @@ fn message_row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         reply_to: r.get(7)?,
         withdrawn_at: r.get(8)?,
         replaces: r.get(9)?,
+        signed_by: r.get(10)?,
     })
 }
 
@@ -445,6 +451,9 @@ impl Store {
             ("replaces", "ALTER TABLE messages ADD COLUMN replaces TEXT;"),
             ("receipt", "ALTER TABLE messages ADD COLUMN receipt INTEGER NOT NULL DEFAULT 0;"),
             ("receipted_at", "ALTER TABLE messages ADD COLUMN receipted_at TEXT;"),
+            // The address whose key verified the request (docs/signed-senders.md). NULL for every
+            // message from before signing and for any that was not signed.
+            ("signed_by", "ALTER TABLE messages ADD COLUMN signed_by TEXT;"),
         ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1")?
@@ -452,6 +461,14 @@ impl Store {
             if !has {
                 conn.execute_batch(ddl)?;
             }
+        }
+        // A held timer remembers whether its setting request was verified, so the message it becomes
+        // carries the mark. Same guarded ALTER.
+        let timer_has: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('timers') WHERE name = 'signed_by'")?
+            .exists([])?;
+        if !timer_has {
+            conn.execute_batch("ALTER TABLE timers ADD COLUMN signed_by TEXT;")?;
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_replaces ON messages(replaces) WHERE replaces IS NOT NULL;",
@@ -546,25 +563,37 @@ impl Store {
     }
 
     pub fn send(&self, m: &NewMessage) -> Result<String> {
-        self.insert(m, false, None)
+        self.insert(m, false, None, None)
+    }
+
+    /// `send`, with the address whose key verified the request (or `None`), and optionally a
+    /// receipt request. Only the broker's route handlers call this with `Some`.
+    pub fn send_signed(&self, m: &NewMessage, receipt: bool, signed_by: Option<&str>) -> Result<String> {
+        self.insert(m, receipt, None, signed_by)
     }
 
     /// `send`, asking for a receipt: when the recipient's ack first passes this message the broker
     /// sends the sender one message of kind `receipt`.
     pub fn send_receipted(&self, m: &NewMessage) -> Result<String> {
-        self.insert(m, true, None)
+        self.insert(m, true, None, None)
     }
 
-    fn insert(&self, m: &NewMessage, receipt: bool, replaces: Option<&str>) -> Result<String> {
+    fn insert(
+        &self,
+        m: &NewMessage,
+        receipt: bool,
+        replaces: Option<&str>,
+        signed_by: Option<&str>,
+    ) -> Result<String> {
         // Read from the table, not kept in memory, so it holds across a restart. `id` is the
         // primary key, so this is one index lookup.
         let newest: Option<String> =
             self.conn.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0))?;
         let (id, ts) = mint_after(newest.as_deref(), time::OffsetDateTime::now_utc());
         self.conn.execute(
-            "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, receipt, replaces)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![id, ts, m.from, m.to, m.kind, m.subject, m.body, m.reply_to, receipt, replaces],
+            "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, receipt, replaces, signed_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![id, ts, m.from, m.to, m.kind, m.subject, m.body, m.reply_to, receipt, replaces, signed_by],
         )?;
         Ok(id)
     }
@@ -650,6 +679,18 @@ impl Store {
         m: &NewMessage,
         receipt: bool,
     ) -> Result<std::result::Result<String, Refusal>> {
+        self.replace_signed(id, m, receipt, None)
+    }
+
+    /// `replace`, with the address whose key verified THIS request (or `None`). The new message is
+    /// marked only by that, never by what it replaces.
+    pub fn replace_signed(
+        &self,
+        id: &str,
+        m: &NewMessage,
+        receipt: bool,
+        signed_by: Option<&str>,
+    ) -> Result<std::result::Result<String, Refusal>> {
         let tx = self.write_tx()?;
         let row = match self.row_sent_by(id, &m.from)? {
             Ok(row) => row,
@@ -665,7 +706,7 @@ impl Store {
             return Ok(Err(Refusal::Acked));
         }
         self.mark_withdrawn(id)?;
-        let new_id = self.insert(m, receipt, Some(id))?;
+        let new_id = self.insert(m, receipt, Some(id), signed_by)?;
         tx.commit()?;
         Ok(Ok(new_id))
     }
@@ -700,12 +741,24 @@ impl Store {
 
     /// Hold `m` until `due`, a time in `ts_of` form. Returns the timer's id.
     pub fn set_timer(&self, m: &NewMessage, due: &str, now: time::OffsetDateTime) -> Result<String> {
+        self.set_timer_signed(m, due, now, None)
+    }
+
+    /// `set_timer`, remembering the address whose key verified the request (or `None`): the message
+    /// the timer becomes carries it.
+    pub fn set_timer_signed(
+        &self,
+        m: &NewMessage,
+        due: &str,
+        now: time::OffsetDateTime,
+        signed_by: Option<&str>,
+    ) -> Result<String> {
         let (id, set_at) = mint_at(now);
         let tid = format!("t{id}");
         self.conn.execute(
-            "INSERT INTO timers(id, due, set_at, sender, recipient, kind, subject, body, reply_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![tid, due, set_at, m.from, m.to, m.kind, m.subject, m.body, m.reply_to],
+            "INSERT INTO timers(id, due, set_at, sender, recipient, kind, subject, body, reply_to, signed_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![tid, due, set_at, m.from, m.to, m.kind, m.subject, m.body, m.reply_to, signed_by],
         )?;
         Ok(tid)
     }
@@ -728,9 +781,9 @@ impl Store {
             let newest: Option<String> = tx.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0))?;
             let (id, ts) = mint_after(newest.as_deref(), now);
             tx.execute(
-                "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![id, ts, t.from, t.to, t.kind, t.subject, t.body, t.reply_to],
+                "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, signed_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, (SELECT signed_by FROM timers WHERE id = ?9))",
+                params![id, ts, t.from, t.to, t.kind, t.subject, t.body, t.reply_to, t.id],
             )?;
             tx.execute("DELETE FROM timers WHERE id = ?1", params![t.id])?;
             ids.push(id);
@@ -970,7 +1023,7 @@ impl Store {
             .unwrap_or_default();
 
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces
+            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces, signed_by
                FROM messages
               WHERE id > ?1 AND withdrawn_at IS NULL AND (sender <> ?2 OR kind = 'timer')
               ORDER BY id ASC",
@@ -997,7 +1050,7 @@ impl Store {
     /// recipient would see something no replay could reproduce.
     pub fn by_id(&self, id: &str) -> Result<Option<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces
+            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces, signed_by
                FROM messages WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], message_row)?;
@@ -1073,7 +1126,7 @@ impl Store {
                 body: format!("id: {id}\nsubject: {subject}\nrecipient: {owner}\nacked at: {now}\n"),
                 reply_to: String::new(),
             };
-            made.push(self.insert(&receipt, false, None)?);
+            made.push(self.insert(&receipt, false, None, None)?);
         }
         Ok(made)
     }
@@ -1090,7 +1143,7 @@ impl Store {
     pub fn history(&self, addr: &str, since: Option<&str>, limit: usize) -> Result<Vec<Message>> {
         let since = since.unwrap_or("");
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces
+            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces, signed_by
                FROM messages
               WHERE id > ?1
               ORDER BY id ASC",
@@ -1287,7 +1340,7 @@ impl Store {
     /// accepted, stored forever, and invisible — the sender having been told it would be delivered.
     pub fn orphaned_messages(&self, limit: usize) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces
+            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces, signed_by
                FROM messages ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], message_row)?;
