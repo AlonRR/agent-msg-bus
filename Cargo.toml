@@ -41,6 +41,11 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
+# Signed senders (docs/signed-senders.md). Default features only: no `rand_core`, so no second RNG
+# stack; a new key's 32 bytes come from `getrandom` directly (src/sign.rs). Already in the lock file
+# as a dependency of ring.
+ed25519-dalek = "2"
+getrandom = "0.3"
 
 [dev-dependencies]
 # test-util: a paused clock, so a test can make time jump the way a suspended laptop does and then

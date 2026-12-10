@@ -185,6 +185,8 @@ pub struct Auth {
     tokens: HashMap<String, String>,
     disabled: bool,
     binding: Binding,
+    /// The addresses that sign, and the signatures seen lately. Empty unless `serve --keys`.
+    signers: crate::sign::Signers,
 }
 
 /// What a broker does when a token acts for another machine's address.
@@ -203,18 +205,28 @@ impl Auth {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         // file is machine -> token; index by token for lookup
         let tokens = map.into_iter().map(|(machine, token)| (token, machine)).collect();
-        Ok(Auth { tokens, disabled: false, binding: Binding::Warn })
+        Ok(Auth { tokens, disabled: false, binding: Binding::Warn, signers: crate::sign::Signers::none() })
     }
 
     pub fn with_binding(self, binding: Binding) -> Auth {
         Auth { binding, ..self }
     }
 
+    /// Name the addresses that must sign. Only ever set here, at start, from the operator's keys
+    /// file: no route can add a key.
+    pub fn with_signers(self, signers: crate::sign::Signers) -> Auth {
+        Auth { signers, ..self }
+    }
+
+    pub fn signers(&self) -> &crate::sign::Signers {
+        &self.signers
+    }
+
     /// Only ever reached via an explicit `--insecure-no-auth` flag. There is deliberately no way to
     /// end up here by omission: a missing tokens file is a hard startup error, not a silent
     /// downgrade to open access.
     pub fn disabled() -> Auth {
-        Auth { tokens: HashMap::new(), disabled: true, binding: Binding::Warn }
+        Auth { tokens: HashMap::new(), disabled: true, binding: Binding::Warn, signers: crate::sign::Signers::none() }
     }
 
     pub fn check(&self, token: Option<&str>) -> bool {
@@ -264,7 +276,7 @@ mod binding_tests {
 
     fn auth() -> Auth {
         let tokens = [("tok-a".to_string(), "machine-a".to_string())].into_iter().collect();
-        Auth { tokens, disabled: false, binding: Binding::Warn }
+        Auth { tokens, disabled: false, binding: Binding::Warn, signers: crate::sign::Signers::none() }
     }
 
     #[test]

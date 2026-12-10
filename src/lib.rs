@@ -9,6 +9,7 @@ pub mod job;
 pub mod hub;
 pub mod relay;
 pub mod server;
+pub mod sign;
 pub mod store;
 pub mod tls;
 pub mod update;
