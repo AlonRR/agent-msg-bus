@@ -28,6 +28,7 @@ struct Rig {
 async fn start() -> Rig {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("amb-relay-{}-{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = dir.join("tokens.json");
     std::fs::write(&tokens, format!(r#"{{"test":"{TOKEN}"}}"#)).unwrap();

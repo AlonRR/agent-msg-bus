@@ -29,6 +29,7 @@ struct Rig {
 fn tokens_file() -> std::path::PathBuf {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("amb-bind-{}-{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = dir.join("tokens.json");
     std::fs::write(&tokens, format!(r#"{{"machine-a":"{TOKEN_A}","machine-b":"{TOKEN_B}"}}"#))
@@ -262,6 +263,7 @@ async fn enforced_subscribing_to_another_machines_address_is_refused() {
 async fn with_auth_disabled_nothing_is_bound() {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("amb-bind-open-{}-{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(&dir).unwrap();
     let r = serve(Auth::disabled().with_binding(Binding::Enforce), dir.join("bus.db")).await;
     let (c, v) = post(&r, "anything", "/send", send_body("machine-b/x", "machine-a/y")).await;

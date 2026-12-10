@@ -35,6 +35,7 @@ struct Rig {
 async fn rig() -> Rig {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("amb-spawn-{}-{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     let home = dir.join("home");
     let cwd = dir.join("admin");
     std::fs::create_dir_all(home.join(".agent-msg-bus")).unwrap();
