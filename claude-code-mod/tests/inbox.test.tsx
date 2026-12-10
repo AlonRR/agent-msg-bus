@@ -727,6 +727,33 @@ describe('waking the session when mail arrives', () => {
     expect(w.prompts.length).toBe(1)
   })
 
+  test('a wake is held for one turn end only: the next turn ending reads nothing', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await turnStart($)
+    w.waiting = [request(1)]
+    await w.clock.advance(60_000)
+    await turnEnd($)
+    await w.clock.advance(0)
+    expect(w.prompts.length).toBe(1)
+    const before = reads(w)
+    await turnStart($)
+    await turnEnd($)
+    await w.clock.advance(0)
+    expect(reads(w)).toBe(before)
+  })
+
+  test('the held wake is read by the time the turn ending has returned', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await turnStart($)
+    w.waiting = [request(1)]
+    await w.clock.advance(60_000)
+    const before = reads(w)
+    await turnEnd($)
+    expect(reads(w)).toBeGreaterThan(before)
+  })
+
   test('an interrupted turn lets a held wake go, as an answered one does', async ($, on) => {
     const w = world(on)
     await start($, w)
