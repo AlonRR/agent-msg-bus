@@ -44,6 +44,8 @@ impl Harness {
 async fn start() -> Harness {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("amb-it-{}-{}", std::process::id(), n));
+    // A directory of an earlier run with the same pid and counter would hand this test its rows.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
     let tokens_path = dir.join("tokens.json");
@@ -278,6 +280,89 @@ async fn an_address_that_subscribes_before_registering_still_appears_in_peers() 
         p.known.iter().map(|k| &k.addr).collect::<Vec<_>>()
     );
     assert!(p.live.contains(&"machine-a/early".to_string()));
+}
+
+/// A row that is provisional while its socket is live - a forget/prune race can leave one - is
+/// listed, and the stored flag is repaired on the way past, so the address stays listed after its
+/// socket closes. A provisional row with no socket stays out of `peers`, and is in `peers?all=1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_provisional_row_is_promoted_and_a_dead_one_stays_out() {
+    let h = start().await;
+    let sock = connect(&h, "machine-a/early").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        // The row is retired under the live socket and comes back provisional.
+        let store = h.state.store.lock().unwrap();
+        store.forget("machine-a/early").unwrap();
+        store.ensure_registered("machine-a/early", "machine-a").unwrap();
+        store.ensure_registered("machine-a/ghost", "machine-a").unwrap();
+    }
+    let c = h.client();
+    let p = blocking(move || c.peers(false).unwrap()).await;
+    let listed: Vec<&String> = p.known.iter().map(|k| &k.addr).collect();
+    assert!(listed.contains(&&"machine-a/early".to_string()), "a live address is missing: {listed:?}");
+    assert!(!listed.contains(&&"machine-a/ghost".to_string()), "a provisional row with no socket was listed: {listed:?}");
+    let c = h.client();
+    let all = blocking(move || c.peers(true).unwrap()).await;
+    assert!(all.known.iter().any(|k| k.addr == "machine-a/ghost"), "peers?all=1 hides a provisional row");
+
+    // Its socket closes: the repaired flag keeps it listed, now not live.
+    drop(sock);
+    for _ in 0..50 {
+        if !h.state.hub.is_live("machine-a/early") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!h.state.hub.is_live("machine-a/early"), "the socket never closed");
+    let c = h.client();
+    let p = blocking(move || c.peers(false).unwrap()).await;
+    let early = p.known.iter().find(|k| k.addr == "machine-a/early");
+    assert!(early.is_some_and(|k| !k.live), "the promoted address dropped out of peers: {:?}", p.known);
+    assert!(!p.known.iter().any(|k| k.addr == "machine-a/ghost"));
+}
+
+/// A socket with no row at all is listed too, under its own machine, and the roster is in address
+/// order whether a row or a socket put the address there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_with_no_row_is_listed_under_its_machine_and_in_order() {
+    let h = start().await;
+    let c = h.client();
+    blocking(move || c.register("machine-a/mmm", "s1", "machine-a", "r", "/x", 1).unwrap()).await;
+    let _a = connect(&h, "machine-a/aaa").await;
+    let _z = connect(&h, "machine-b/zzz").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let store = h.state.store.lock().unwrap();
+        store.forget("machine-a/aaa").unwrap();
+        store.forget("machine-b/zzz").unwrap();
+    }
+    let c = h.client();
+    let p = blocking(move || c.peers(false).unwrap()).await;
+    let order: Vec<&str> = p.known.iter().map(|k| k.addr.as_str()).collect();
+    assert_eq!(order, ["machine-a/aaa", "machine-a/mmm", "machine-b/zzz"]);
+    let z = p.known.iter().find(|k| k.addr == "machine-b/zzz").unwrap();
+    assert_eq!(z.machine, "machine-b");
+    assert!(z.live);
+}
+
+/// `all=true` asks for provisional rows as `all=1` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_all_true_lists_provisional_rows_too() {
+    let h = start().await;
+    h.state.store.lock().unwrap().ensure_registered("machine-a/ghost", "machine-a").unwrap();
+    let base = h.base.clone();
+    let body: serde_json::Value = blocking(move || {
+        ureq::get(&format!("{base}/peers?all=true"))
+            .set("Authorization", &format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap()
+    })
+    .await;
+    let known = body["known"].as_array().unwrap();
+    assert!(known.iter().any(|k| k["addr"] == "machine-a/ghost"), "{body}");
 }
 
 /// `pushed_to: 0` must say WHY. Self-send is what anyone reaches for first to test their own inbox,
