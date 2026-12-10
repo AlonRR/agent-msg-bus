@@ -888,6 +888,28 @@ describe('watch mode', () => {
     expect(spawned[0]?.argv).toEqual(['C:\\L\\agent-msg-bus\\agent-msg-bus.exe', 'watch', 'machine-a/repo', '--fallback', 'machine-a/repo.0123abcd'])
   })
 
+  test('the watch gets the session id in its environment', WATCH, async ($, on) => {
+    const w = world(on)
+    const envs: unknown[] = []
+    on('process.spawn', async function* ($, e) {
+      envs.push(e.env)
+      await w.clock.sleep(1_000)
+      return { value: { code: 0, signal: null } }
+    })
+    await start($, w)
+    await w.clock.advance(0)
+    expect(envs).toEqual([{ CLAUDE_CODE_SESSION_ID: '0123abcd-0000-0000-0000-000000000000' }])
+  })
+
+  test('an address with no fallback name gets none, pinned or not', WATCH, async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify({ ...ME, pinned: false, fallback: null })
+    const spawned = watching(on, w, [[]])
+    await start($, w)
+    await w.clock.advance(0)
+    expect(spawned[0]?.argv).toEqual(['C:\\L\\agent-msg-bus\\agent-msg-bus.exe', 'watch', 'machine-a/repo'])
+  })
+
   test('a pinned address gets no fallback', WATCH, async ($, on) => {
     const w = world(on)
     w.whoami = JSON.stringify({ ...ME, pinned: true, fallback: null })
@@ -930,6 +952,21 @@ describe('watch mode', () => {
     expect(spawned.length).toBe(1)
     await w.clock.advance(1_000)
     expect(spawned.length).toBe(2)
+  })
+
+  test('a watch that cannot start is an end like any other: said, and started again', WATCH, async ($, on) => {
+    const w = world(on)
+    let starts = 0
+    on('process.spawn', async function* () {
+      starts += 1
+      throw new Error('spawn refused')
+    })
+    await start($, w)
+    await w.clock.advance(0)
+    expect(starts).toBe(1)
+    expect(w.statuses.at(-1)).toBe('bus: watch stopped; restarting')
+    await w.clock.advance(30_000)
+    expect(starts).toBe(2)
   })
 
   test('a state line other than connected is said in the status line, version_skew is not, and none of them reads; junk lines do nothing', WATCH, async ($, on) => {
