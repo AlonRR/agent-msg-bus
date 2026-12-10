@@ -22,6 +22,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.4.42] — 2026-12-10
+
 ### Added
 
 - **`withdraw <id> --from <addr>`** takes back a message its recipient has not acked. Only its
@@ -39,8 +41,9 @@ explicitly not part of it and can change in a patch.
 - **`send --receipt`**: when an ack first passes a flagged message, the broker sends its sender one
   message of kind `receipt` from `broker/receipt`, in the same transaction as the ack. Exactly once
   per message, none for a withdrawn one. Every send route refuses `broker/receipt` as the sender
-  and `receipt` as the kind, in every binding mode. The inbox mod is unchanged: `receipt` is not a
-  default wake kind.
+  and `receipt` as the kind, in every binding mode.
+- **Inbox mod 0.4.1:** a `receipt` wakes no session, even one listing it in `wakeKinds`, and is left
+  out of the unread band and its count.
 - The `messages` table gains `withdrawn_at`, `replaces`, `receipt` and `receipted_at`, added in place
   on an existing database (guarded by `pragma_table_info`). A message's JSON gains `withdrawn_at` and
   `replaces` only when set, so what a client reads today is unchanged.
