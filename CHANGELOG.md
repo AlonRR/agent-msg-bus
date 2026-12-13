@@ -22,6 +22,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-13
+
 ### Inbox mod 0.5.0 (increment 5 of `docs/session-mailboxes.md`)
 
 - **The default mode holds one watch.** New `mode` value `auto`, now the default: with the gate open
