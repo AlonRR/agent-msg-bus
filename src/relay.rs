@@ -125,7 +125,7 @@ async fn health(State(st): State<RelayState>) -> Response {
     Json(serde_json::json!({
         "ok": true,
         "role": "relay",
-        "version": crate::VERSION,
+        "version": crate::restart::own_version(),
         "broker": *st.broker,
         "subscribed": held,
     }))
@@ -290,6 +290,8 @@ async fn pump(local: WebSocket, st: RelayState, addr: String, member_of: Option<
                                     release(&st);
                                     return;
                                 }
+                                // The restart waits for a moment when this has not happened lately.
+                                crate::restart::note_frame();
                             }
                             // Pings and pongs carry no payload worth forwarding, but their ARRIVAL
                             // is the liveness signal. Discarding them silently is what let a dead

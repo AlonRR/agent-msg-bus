@@ -9,6 +9,7 @@ pub mod identity;
 pub mod job;
 pub mod hub;
 pub mod relay;
+pub mod restart;
 pub mod server;
 pub mod sign;
 pub mod store;

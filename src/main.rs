@@ -1297,7 +1297,11 @@ async fn relay(listen: &str, broker: &str, token: &str, ca_file: &str) {
         tls,
     };
 
-    let listener = match tokio::net::TcpListener::bind(listen).await {
+    // A successor started by a relay that is replacing itself retries the bind: the old relay drops
+    // its listener just before starting it, and the port may take a moment to come free.
+    let successor = std::env::var("AMB_RELAY_SUCCESSOR").map(|v| v == "1").unwrap_or(false);
+    let wait = successor.then_some(agent_msg_bus::restart::SUCCESSOR_BIND_FOR);
+    let mut listener = match bind_relay(listen, wait).await {
         Ok(l) => l,
         // Exit 0, not 1: another relay already serves this port, so there is nothing to do and
         // nothing wrong. This makes a supervisor that re-launches on a timer a safe no-op instead of
@@ -1319,9 +1323,81 @@ async fn relay(listen: &str, broker: &str, token: &str, ca_file: &str) {
         println!("trusting {} for the broker's TLS, alongside the public roots", ca.display());
     }
     println!("subscribe with: ws://{listen}/sub?addr=<your-address>");
-    if let Err(e) = axum::serve(listener, agent_msg_bus::relay::app(state)).await {
-        eprintln!("agent-msg-bus: relay error: {e}");
-        std::process::exit(1);
+
+    // Restarting onto a newer installed build, unless switched off. See `restart`.
+    agent_msg_bus::restart::init();
+    let settings = agent_msg_bus::restart::Settings::from_env();
+    let own = agent_msg_bus::restart::own_version();
+    let mut skip: Option<String> = None;
+    loop {
+        let app = agent_msg_bus::relay::app(state.clone());
+        let Some(s) = settings.as_ref() else {
+            if let Err(e) = axum::serve(listener, app).await {
+                eprintln!("agent-msg-bus: relay error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        };
+        // When the restart branch wins, the serve future is dropped and with it the listener, so
+        // the port is free before the successor is started. Sessions already connected stay up
+        // until this process exits.
+        let target = tokio::select! {
+            r = std::future::IntoFuture::into_future(axum::serve(listener, app)) => {
+                if let Err(e) = r {
+                    eprintln!("agent-msg-bus: relay error: {e}");
+                }
+                std::process::exit(1);
+            }
+            t = agent_msg_bus::restart::wait_for_restart(s, &own, skip.as_deref()) => t,
+        };
+        match agent_msg_bus::restart::launch_successor(&s.installed) {
+            Ok(Some(mut child)) => {
+                eprintln!(
+                    "relay: restarting onto {target} (this relay is {own}); successor pid {}",
+                    child.id()
+                );
+                let (l, t) = (listen.to_string(), target.clone());
+                let up = tokio::task::spawn_blocking(move || agent_msg_bus::restart::successor_is_up(&l, &t))
+                    .await
+                    .unwrap_or(false);
+                if up {
+                    eprintln!("relay: the successor is serving {target}; this relay exits");
+                    std::process::exit(0);
+                }
+                eprintln!(
+                    "relay: the successor did not come up on {listen} within its deadline; stopping it \
+                     and taking the port back. {target} is not tried again."
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Ok(None) => unreachable!("launch_successor returns a child or an error"),
+            Err(e) => eprintln!("relay: cannot start {}: {e}; staying on {own}", s.installed.display()),
+        }
+        skip = Some(target);
+        listener = match bind_relay(listen, Some(std::time::Duration::from_secs(15))).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("agent-msg-bus: cannot take {listen} back after a failed restart: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
+}
+
+/// Bind the relay's port, retrying on "in use" for up to `wait` when given one.
+async fn bind_relay(
+    listen: &str,
+    wait: Option<std::time::Duration>,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let end = std::time::Instant::now() + wait.unwrap_or_default();
+    loop {
+        match tokio::net::TcpListener::bind(listen).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && std::time::Instant::now() < end => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            other => return other,
+        }
     }
 }
 
