@@ -52,6 +52,10 @@ explicitly not part of it and can change in a patch.
 - Dependencies raised past their advisories (`Cargo.lock` only): `serde_json` 1.0.151 to 1.0.157
   (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), `url` 2.5.8 to 2.5.9
   (RUSTSEC-2026-0592), `webpki-roots` 1.0.9 to 1.0.12 (RUSTSEC-2026-0381).
+- `rusqlite` 0.32 to 0.44, which takes `libsqlite3-sys` 0.30.1 to 0.41.0 (RUSTSEC-2026-0459) and
+  the bundled SQLite from 3.46 to 3.55.0. No source change was needed. An existing database file
+  opens and reads unchanged, checked by writing one with the previous build (messages and a held
+  timer) and reading and sending on it with this one.
 
 ## [0.4.42] — 2026-12-10
 
