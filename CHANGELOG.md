@@ -53,7 +53,9 @@ explicitly not part of it and can change in a patch.
   Windows after the SQLite upgrade above.** The bundled SQLite is now built with
   `SQLITE_ENABLE_SETLK_TIMEOUT=1` (`.cargo/config.toml`), so its Windows file layer waits for a
   contended lock in the operating system, up to `busy_timeout`, instead of sleeping and retrying.
-  No effect on Linux. Measured on the 100-writer unit test: median 2.6 s down to 0.4 s.
+  Measured on the 100-writer unit test on Windows: median 2.6 s down to 0.4 s. On Linux the option
+  is compiled in too, but this SQLite's Unix file layer has no blocking lock and keeps polling;
+  the same test took 0.09 to 0.23 s with and without it.
 
 ### Security
 

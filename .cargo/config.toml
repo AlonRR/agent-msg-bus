@@ -5,8 +5,10 @@
 # built-in busy handler, which sleeps 1 to 100 ms between tries. A Windows sleep rounds up to the
 # 15.6 ms timer tick, so a crowd of writers all wake on the same tick, one wins, the rest sleep
 # again, and the last of them runs past `busy_timeout` and fails with "database is locked". SQLite
-# 3.46 to 3.55 (rusqlite 0.32 to 0.44) made that worse. The Unix VFS in this SQLite ignores the
-# option and keeps polling, so it changes nothing there.
+# 3.46 to 3.55 (rusqlite 0.32 to 0.44) made that worse. On Linux the option is compiled in too
+# (shared-memory locks get a mutex per slot, and the WAL code takes its blocking-lock paths), but
+# this SQLite's Unix file lock is a placeholder that still makes one non-blocking try, so it keeps
+# polling; the 100-writer test took the same 0.09 to 0.23 s with and without it.
 #
 # A value already in the environment wins over this one (no `force`).
 [env]
