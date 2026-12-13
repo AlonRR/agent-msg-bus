@@ -737,8 +737,19 @@ fn main() {
             let addr = addr.as_deref().unwrap_or_default();
             // A session address is watched as a member of its repo mailbox unless told not to. The
             // relay checks the broker serves it, and says so on the stream when it does not.
+            //
+            // Only when the broker does not say it is too old. A name of this shape below the gate is
+            // the old fallback name (`<repo>.<8 hex>`), which connected with no membership and must
+            // keep doing so: the relay refuses `member_of` there. A broker that cannot be asked right
+            // now is not "too old": the watch retries for ever, and the relay checks at every connect.
             let member_of = member_of.clone().or_else(|| {
-                if no_repo { None } else { agent_msg_bus::hook::repo_of_session_address(addr) }
+                if no_repo {
+                    return None;
+                }
+                let repo = agent_msg_bus::hook::repo_of_session_address(addr)?;
+                let (url, token, ca_file) = resolve_conn(&cli);
+                let client = Client::configured(&url, &token, std::time::Duration::from_secs(5), &ca_file).ok()?;
+                (!matches!(client.session_gate(), agent_msg_bus::hook::Gate::Closed(_))).then_some(repo)
             });
             watch(&relay, addr, fallback.clone(), member_of)
         }
@@ -1168,7 +1179,11 @@ fn whoami(cli: &Cli, json: bool) {
     // Old names that still exist and are not aliased to this one. Nothing else on the bus reports
     // this: the sender is told "queued for a known address", which is true, and the mail sits where
     // nobody listens. Only worth printing when there is something to say.
-    if let Ok(p) = &peers {
+    //
+    // Only against a broker that says it predates session addresses. With them, `<repo>.<8 hex>` is
+    // a live session's own mailbox, and `migrate` onto the repo address would take it over. A broker
+    // that could not be asked is not a verdict either way, so nothing is suggested.
+    if let (Ok(p), agent_msg_bus::hook::Gate::Closed(_)) = (&peers, &gate) {
         let siblings = agent_msg_bus::identity::stranding_siblings(&addr, p);
         if !siblings.is_empty() {
             let unread: usize = siblings.iter().map(|(_, n)| n).sum();

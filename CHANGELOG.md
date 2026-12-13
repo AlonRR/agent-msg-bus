@@ -41,6 +41,10 @@ against a real broker until the release commit moves the version and the broker 
   gate sends `{"_relay": "upstream_too_old"}` and retries instead of connecting without the repo
   mailbox.
 - `register` sends the repo name, which the hook sent empty.
+- `watch`'s default membership applies only when the broker does not report itself below the gate, so
+  the old fallback name `<repo>.<8 hex>` still connects against an older broker. `whoami` no longer
+  offers `migrate` for a live session's address (a live `<repo>.<8 hex>` is not a stranded leftover),
+  and offers nothing unless the broker reports itself below the gate.
 - `watch <session address>` is a member of its repo mailbox by default (`--no-repo` to opt out).
 - `read`, `read --unread` and `--json` of a session address cover the session's mailbox and the
   repo's, oldest first, each message naming its `mailbox`; `total` counts both. `ack` of a session
@@ -68,7 +72,8 @@ against a real broker until the release commit moves the version and the broker 
   optional `by`, the acking session's address, which leaves its own socket out of the cursor frame.
   The membership lives on the connection only; nothing is stored.
 - `watch --member-of <addr>`, which passes the parameter, and the relay passes it upstream.
-  A broker without membership ignores it.
+  A broker without membership ignores it; since the 0.5.0 gate (below) the relay itself refuses it
+  against a broker under 0.5.0.
 - **Drain a gone session's mail into its repo mailbox** (design: `docs/session-mailboxes.md`,
   increment 2). Behind `serve --drain-after [<time>]` (30m with no value), off by default. A session
   address (`<repo>.<8 hex>`) that subscribed with `member_of` and has had no connection for the

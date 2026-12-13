@@ -339,7 +339,11 @@ a client counting unread mail drops what is at or below `up_to`. Sessions that d
 `--member-of` see none of this: their frames are unchanged. `--member-of` takes one mailbox address,
 not a pattern. The broker only pushes cursor frames to other members; to keep a session's own ack
 from being announced to itself, send `by` (its own address) in the `/ack` body. A broker older than
-0.4.44 ignores the parameter, and the session then gets its own mailbox only.
+0.4.44 ignores the parameter, and the session then gets its own mailbox only. Through the relay
+it is stricter: below 0.5.0 (the version-gate, *Session addresses*) the relay does not connect a
+subscription that has `member_of`, and says so in an `upstream_too_old` frame, rather than let the
+session silently miss the repo's mail. So until the broker is 0.5.0, `--member-of` through a relay
+connects nothing, whatever the broker could do.
 
 ### When a session is gone: the drain
 

@@ -131,6 +131,10 @@ pub fn stranding_siblings(me: &str, peers: &PeersOut) -> Vec<(String, usize)> {
             k.addr.strip_prefix(&prefix).is_some_and(|s| s == "nosession" || is_session_id(s))
         })
         .filter(|k| !aliased.iter().any(|a| a == &k.addr))
+        // A socket is held: someone is listening, so nothing sent there is stranded, and `migrate`
+        // onto `me` would take a live session's mailbox from it. Since 0.5.0 a live
+        // `<repo>.<8 hex>` is a session's own address, not a leftover.
+        .filter(|k| !k.live)
         .map(|k| (k.addr.clone(), k.pending))
         .collect();
     // Worst first: the one holding unread mail is the one worth acting on today.
@@ -459,5 +463,17 @@ mod sibling_tests {
         assert_eq!(found.len(), 3);
         assert_eq!(found[0].1, 7, "not ordered by unread count, so the worst is not first");
         assert_eq!(found[2].1, 0);
+    }
+
+    /// Since 0.5.0 a live `<repo>.<8 hex>` is a session's own address. Reporting it as a leftover
+    /// would have `whoami` advise `migrate`, which points that name at the repo address and takes the
+    /// mailbox from the session using it. A socket held means someone is there.
+    #[test]
+    fn a_live_session_address_is_not_a_stranded_sibling() {
+        let mut live = p("machine-a/homelab.3da118c4", 4, &[]);
+        live.live = true;
+        let peers = out(vec![p("machine-a/homelab", 0, &[]), live, p("machine-a/homelab.814c3d22", 7, &[])]);
+        let found = stranding_siblings("machine-a/homelab", &peers);
+        assert_eq!(found, vec![("machine-a/homelab.814c3d22".to_string(), 7)], "{found:?}");
     }
 }

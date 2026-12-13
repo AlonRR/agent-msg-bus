@@ -1,6 +1,7 @@
 # Session mailboxes that drain into the repo mailbox: design
 
-Status: design only, nothing built. Decided: each session gets its own mailbox, and a session's
+Status: increments 1 to 3 are built (the broker's membership and drain, and the client's session
+addresses, unreleased); 4 to 6 are not. Decided: each session gets its own mailbox, and a session's
 unread mail moves to its repo's shared mailbox once the session has been gone for a grace period
 (D65 (e), 13 Dec 2026). The choices still open are listed at the end.
 
@@ -322,6 +323,19 @@ Built in the 0.5.0 address-derivation change (`CHANGELOG.md`, Unreleased). The c
 - **`read`/`ack` cover both** by merging two ordinary reads in the client, so the broker's `/messages`
   and `/ack` are unchanged. `ack` moves the repo cursor only as far as the newest unread repo message
   at or before the id.
+- **The relay refuses a membership below the gate.** So until the broker reports 0.5.0 (on `main`,
+  until the release commit), no `--member-of` subscription connects through a relay, whatever the
+  broker could do. `watch`'s default membership is dropped on a broker that reports itself below the
+  gate, so the old fallback name `<repo>.<8 hex>` still connects.
+- **Never-subscribed sessions.** A session address that only polls with `read` is never subscribed,
+  so it has no drain clock: if it ends with mail unread, that mail waits under its own name and no
+  later session reads it. This is v0.3.0's stranding again for sessions that do not run `watch`,
+  which the standing decision (do not arm a watch) makes the default until the mod's held watch
+  (increment 5) subscribes every session.
+- **`ack`'s `by` defaults to the address given**, so `ack <repo address> <id>` records the repo
+  address as the handler of a drained copy; pass `--by <session address>` for that.
+- **The hook gates on the broker only.** A relay that predates `member_of` passing drops it without
+  a word (the design's "relay that drops `member_of`" risk); the hook cannot see that.
 - **Left for later.** The hook does not register the repo address itself (a fourth broker call would
   not fit the hook's deadline budget); the broker registers it when a member subscribes.
 

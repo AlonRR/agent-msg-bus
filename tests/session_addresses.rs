@@ -99,7 +99,13 @@ async fn session_start(rig: &Rig) -> String {
 
 /// The binary with `args`, as this session would run it: its stdout and success.
 async fn run(rig: &Rig, args: &[&str]) -> (bool, String, String) {
+    run_as(rig, SESSION_ID, args).await
+}
+
+/// `run`, as the session with this id.
+async fn run_as(rig: &Rig, session_id: &str, args: &[&str]) -> (bool, String, String) {
     let mut c = command(rig);
+    c.env("CLAUDE_CODE_SESSION_ID", session_id);
     c.args(["--url", &rig.base, "--token", TOKEN]).args(args);
     blocking(move || {
         let out = c.output().unwrap();
@@ -155,6 +161,10 @@ async fn on_a_broker_that_serves_them_the_hook_registers_the_session_address_wit
     assert!(banner.contains(&format!("send --from {SESSION}")), "the send line does not name the session address: {banner}");
     assert!(banner.contains(&format!("ack {SESSION} <last-message-id>")), "{banner}");
     assert!(banner.contains(&format!("remind {SESSION}")), "{banner}");
+    // It must not promise what the broker may not do: the drain is off unless asked for, and only a
+    // subscribed session has a clock.
+    assert!(!banner.contains("nothing is stranded"), "promises the drain unconditionally: {banner}");
+    assert!(banner.contains("no later session reads it") && banner.contains("--drain-after"), "{banner}");
     let rows = known(&r).await;
     let row = rows.iter().find(|k| k.addr == SESSION).expect("the session address is not registered");
     assert_eq!(row.repo, "thing", "register sent no repo");
@@ -400,11 +410,8 @@ async fn the_cli_ack_names_the_acker_so_only_the_other_member_hears_the_cursor_m
 
 // ---- watch ---------------------------------------------------------------------------------------
 
-/// `watch <session address>` reads the repo mailbox too, with no flag: the default for a derived
-/// session address. The relay is the real one, in front of the broker.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn watch_of_a_session_address_reads_the_repo_mailbox_by_default() {
-    let r = rig(NEW).await;
+/// A relay in front of the rig's broker, on a free port.
+async fn relay_for(r: &Rig) -> String {
     let rstate = agent_msg_bus::relay::RelayState {
         broker: Arc::new(r.base.clone()),
         token: Arc::new(TOKEN.to_string()),
@@ -414,11 +421,13 @@ async fn watch_of_a_session_address_reads_the_repo_mailbox_by_default() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(l, agent_msg_bus::relay::app(rstate)).await.unwrap() });
-    register_both(&r).await;
-    send(&r, REPO, "for the repo").await;
+    relay
+}
 
-    let mut c = command(&r);
-    c.args(["watch", SESSION, "--relay", &relay]).stdout(Stdio::piped()).stderr(Stdio::null());
+/// `watch` with `args`, its stdout lines on a channel. Killed by the caller.
+fn spawn_watch(r: &Rig, relay: &str, args: &[&str]) -> (std::process::Child, std::sync::mpsc::Receiver<String>) {
+    let mut c = command(r);
+    c.arg("watch").args(args).args(["--relay", relay]).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = c.spawn().unwrap();
     let out = child.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -429,22 +438,100 @@ async fn watch_of_a_session_address_reads_the_repo_mailbox_by_default() {
             }
         }
     });
-    let found = blocking(move || {
-        let deadline = std::time::Instant::now() + WAIT;
-        let mut seen = Vec::new();
-        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-            match rx.recv_timeout(left) {
-                Ok(l) if l.contains("for the repo") => return Ok(l),
-                Ok(l) => seen.push(l),
-                Err(_) => break,
-            }
+    (child, rx)
+}
+
+/// Every line until one contains `needle` (returned), or `WAIT` passes (the lines seen are the error).
+fn until_line(rx: &std::sync::mpsc::Receiver<String>, needle: &str) -> Result<String, Vec<String>> {
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut seen = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(l) if l.contains(needle) => return Ok(l),
+            Ok(l) => seen.push(l),
+            Err(_) => break,
         }
-        Err(seen)
-    })
-    .await;
+    }
+    Err(seen)
+}
+
+/// `watch <session address>` reads the repo mailbox too, with no flag: the default for a derived
+/// session address, on a broker that serves them. The relay is the real one, in front of the broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_of_a_session_address_reads_the_repo_mailbox_by_default() {
+    let r = rig(NEW).await;
+    let relay = relay_for(&r).await;
+    register_both(&r).await;
+    send(&r, REPO, "for the repo").await;
+    let (mut child, rx) = spawn_watch(&r, &relay, &[SESSION]);
+    let found = blocking(move || until_line(&rx, "for the repo")).await;
     let _ = child.kill();
     let _ = child.wait();
     let line = found.unwrap_or_else(|seen| panic!("no repo mail through `watch <session address>`: {seen:?}"));
     let v: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(v["mailbox"], REPO, "{v}");
+}
+
+/// Below the gate `<repo>.<8 hex>` is the old fallback name: it connected with no membership, and the
+/// relay refuses a membership there, so the default must not add one. Own mail still arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_of_a_session_shaped_name_below_the_gate_adds_no_membership() {
+    let r = rig(OLD).await;
+    let relay = relay_for(&r).await;
+    register_both(&r).await;
+    send(&r, SESSION, "for the fallback name").await;
+    let (mut child, rx) = spawn_watch(&r, &relay, &[SESSION]);
+    let found = blocking(move || until_line(&rx, "for the fallback name")).await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let line = found.unwrap_or_else(|seen| panic!("a below-the-gate watch of a fallback name got nothing: {seen:?}"));
+    assert!(!line.contains("upstream_too_old"), "{line}");
+}
+
+/// `--no-repo` is the way out for a pin that has a session address's shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_no_repo_does_not_read_the_repo_mailbox() {
+    let r = rig(NEW).await;
+    let relay = relay_for(&r).await;
+    register_both(&r).await;
+    send(&r, REPO, "for the repo").await;
+    send(&r, SESSION, "own mail").await;
+    let (mut child, rx) = spawn_watch(&r, &relay, &[SESSION, "--no-repo"]);
+    // The own mail is replayed first, and the repo mail would follow it at once if it were read.
+    let found = blocking(move || {
+        let own = until_line(&rx, "own mail")?;
+        let more = rx.recv_timeout(Duration::from_millis(800));
+        Ok::<_, Vec<String>>((own, more.ok()))
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let (own, more) = found.unwrap_or_else(|seen| panic!("no own mail: {seen:?}"));
+    assert!(own.contains("own mail"));
+    assert!(more.as_deref().is_none_or(|l| !l.contains("for the repo")), "the repo mailbox was read: {more:?}");
+}
+
+// ---- whoami among sibling sessions ---------------------------------------------------------------
+
+/// Two live session addresses are siblings by name (`<repo>.<8 hex>`), and `whoami` once read every
+/// such name as a leftover to `migrate` onto the repo address, which would take a live session's
+/// mailbox from it. It must say nothing of the kind, as either session and as a session with no
+/// usable id (which keeps the repo address).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoami_never_offers_to_migrate_a_live_sessions_mailbox() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    let c = Client::new(&r.base, TOKEN);
+    blocking(move || c.register(OTHER, "99999999-1", "machine-a", "thing", "/x", 1).unwrap()).await;
+    send(&r, OTHER, "unread, and not a leftover").await;
+    let mut sockets = vec![member(&r, SESSION).await, member(&r, OTHER).await];
+    for id in [SESSION_ID, "99999999-0000-0000-0000-000000000000", "not-a-hex-id"] {
+        let (ok, out, err) = run_as(&r, id, &["whoami"]).await;
+        assert!(ok, "{out}{err}");
+        for said in [&out, &err] {
+            assert!(!said.contains("migrate"), "as {id}: whoami suggests migrating a live session: {said}");
+            assert!(!said.contains("NOT aliased"), "as {id}: {said}");
+        }
+    }
+    sockets.clear();
 }

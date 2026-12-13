@@ -673,8 +673,12 @@ pub fn run() -> ! {
              read or ack its mail. The repo's shared mailbox is `{repo}`: mail sent there is also \
              delivered to this session, and `read {addr}`, `read {addr} --unread` and `ack {addr} \
              <id>` cover both mailboxes (each message says which it came from). Footers and \
-             replies should name `{addr}`. If this session ends, its unread mail moves to `{repo}` \
-             once the broker's grace has passed, so nothing is stranded.\n"
+             replies should name `{addr}`.\n\
+             ⚠ The `Nothing is lost by not subscribing` note below is about the repo address. A \
+             session address is read by this session alone: if it ends with mail unread, that mail \
+             waits under `{addr}` and no later session reads it unless it asks for that name. It \
+             moves to `{repo}` only if this session was subscribed (`watch ... --member-of`) and the \
+             broker runs the drain (`serve --drain-after`), once the grace has passed.\n"
         )
     } else if pinned {
         format!(

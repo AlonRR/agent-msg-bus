@@ -5,9 +5,11 @@
 //! program parsing that text breaks the first time a line is reworded. These run the real binary
 //! against a real broker, because the output is the contract.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
-use agent_msg_bus::server::{app, AppState};
+use agent_msg_bus::server::AppState;
 use agent_msg_bus::store::Store;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -24,6 +26,12 @@ struct Broker {
 }
 
 async fn broker() -> Broker {
+    broker_reporting("0.4.43").await
+}
+
+/// A broker that reports `version` on `/health`, so a test never depends on the build's own version
+/// (which crosses the session-address gate at the 0.5.0 release).
+async fn broker_reporting(version: &'static str) -> Broker {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("amb-json-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
@@ -39,7 +47,7 @@ async fn broker() -> Broker {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        axum::serve(listener, app(state)).await.unwrap();
+        axum::serve(listener, common::app_reporting(state, version)).await.unwrap();
     });
     Broker { base: format!("http://127.0.0.1:{port}"), home }
 }
@@ -171,7 +179,7 @@ async fn whoami_json_names_the_address_to_read_and_whether_the_broker_knows_it()
     assert_eq!(before["bound"], serde_json::Value::Null, "{before}");
     assert_eq!(before["fallback"], format!("{addr}.0123abcd").as_str(), "{before}");
     assert_eq!(before["registered"], false, "{before}");
-    // The 0.5.0 fields. This broker's real build is below the gate, so the session address is the
+    // The 0.5.0 fields. This broker reports 0.4.43, below the gate, so the session address is the
     // repo address and the session reads one mailbox: the old fields above are as they were.
     assert_eq!(before["repo_address"], addr.as_str(), "{before}");
     assert_eq!(before["session_address"], addr.as_str(), "{before}");

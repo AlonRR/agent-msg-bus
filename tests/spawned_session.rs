@@ -6,9 +6,11 @@
 //! must never be registered on the repo address at all, not even briefly. These run the real hook
 //! against a real broker for that reason.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
-use agent_msg_bus::server::{app, AppState};
+use agent_msg_bus::server::AppState;
 use agent_msg_bus::store::Store;
 use std::io::Write;
 use std::path::PathBuf;
@@ -50,7 +52,10 @@ async fn rig() -> Rig {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        axum::serve(listener, app(state)).await.unwrap();
+        // The assertions here are about the repo address, the one a broker below the version gate
+        // (`hook::SESSION_ADDRESS_MIN_BROKER`) leaves a session on. The real build crosses that gate
+        // at the 0.5.0 release, so the rig says which side it is on rather than inheriting it.
+        axum::serve(listener, common::app_reporting(state, "0.4.43")).await.unwrap();
     });
     let base = format!("http://127.0.0.1:{port}");
     let config = serde_json::json!({
