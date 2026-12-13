@@ -454,16 +454,124 @@ fn a_second_drain_is_told_only_about_its_own_copies() {
 }
 
 #[test]
-fn mail_sent_to_the_dead_name_while_drained_is_the_sessions_again_once_it_returns() {
-    // It was stored while the name was an alias, so the repo mailbox saw it. Once the name is the
-    // session's again it is the session's own unread mail, by the cursor it left. Nothing is lost.
+fn mail_sent_to_the_dead_name_while_drained_stays_in_the_repo_mailbox_after_take_back() {
+    // D67 (a): drained mail stays in the repo mailbox. Mail that arrives for the dead name while it
+    // is drained belongs to the repo from the moment it is stored, and take-back does not pull it
+    // back to the session (this test pinned the opposite, that it became the session's own again).
     let (s, now) = world(Duration::minutes(40));
     s.drain_session(S1, now).unwrap();
     let id = s.send(&msg(SENDER, S1, "while you were gone")).unwrap();
     assert_eq!(ids(&s.pending_for(REPO).unwrap()), vec![id.clone()]);
-    s.take_back(S1, now).unwrap();
-    assert_eq!(ids(&s.pending_for(S1).unwrap()), vec![id]);
-    assert!(s.pending_for(REPO).unwrap().is_empty(), "and the repo no longer holds it");
+
+    let notice = s.take_back(S1, now).unwrap().expect("a notice for mail that arrived while drained");
+
+    let in_repo = s.pending_for(REPO).unwrap();
+    assert_eq!(in_repo.len(), 1, "still unread in the repo mailbox: {in_repo:?}");
+    assert_eq!(in_repo[0].original_id.as_deref(), Some(id.as_str()));
+    assert_eq!(in_repo[0].drained_from.as_deref(), Some(S1));
+    assert_eq!(ids(&s.pending_for(S1).unwrap()), vec![notice.id.clone()], "the session sees only the notice");
+    assert!(notice.body.lines().nth(1).unwrap().starts_with(&format!("{id} -> {} |", in_repo[0].id)), "{}", notice.body);
+    assert!(notice.body.lines().nth(1).unwrap().ends_with("| unread"), "{}", notice.body);
+}
+
+#[test]
+fn mail_that_arrived_while_drained_and_was_handled_is_in_the_notice_as_handled_and_not_resurrected() {
+    let (s, now) = world(Duration::minutes(40));
+    s.drain_session(S1, now).unwrap();
+    let id = s.send(&msg(SENDER, S1, "handled while away")).unwrap();
+    s.ack_by(REPO, &id, Some(S2)).unwrap();
+    let at = s.by_id(&id).unwrap().unwrap().handled_at.expect("the ack named S2, so it is recorded");
+
+    let notice = s.take_back(S1, now).unwrap().expect("a notice");
+
+    assert!(notice.body.lines().nth(1).unwrap().ends_with(&format!("| handled by {S2} at {at}")), "{}", notice.body);
+    assert!(s.pending_for(REPO).unwrap().is_empty(), "nothing is unread in the repo");
+    assert_eq!(ids(&s.pending_for(S1).unwrap()), vec![notice.id], "and it does not come back to the session");
+}
+
+#[test]
+fn a_copy_whose_sender_is_the_repo_address_is_unread_in_the_repo_mailbox() {
+    let (s, now) = world(Duration::minutes(40));
+    s.send(&msg(REPO, S1, "from the repo address")).unwrap();
+    let copies = s.drain_session(S1, now).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(ids(&s.pending_for(REPO).unwrap()), ids(&copies), "not hidden by the echo filter");
+}
+
+fn receipted(s: &Store, to: &str, subject: &str) -> String {
+    s.send_receipted(&msg(SENDER, to, subject)).unwrap()
+}
+
+fn receipts_for(s: &Store) -> Vec<agent_msg_bus::store::Message> {
+    s.history(SENDER, None, 50).unwrap().into_iter().filter(|m| m.kind == "receipt").collect()
+}
+
+#[test]
+fn acking_a_drained_copy_sends_the_receipt_naming_the_original_id_once() {
+    let (s, now) = world(Duration::minutes(40));
+    let original = receipted(&s, S1, "please confirm");
+    let copy = s.drain_session(S1, now).unwrap().remove(0);
+
+    let made = s.ack_by(REPO, &copy.id, Some(S2)).unwrap();
+
+    assert_eq!(made.len(), 1, "one receipt: {made:?}");
+    assert_eq!(made[0].to, SENDER);
+    assert!(made[0].subject.contains(&original) && !made[0].subject.contains(&copy.id), "{}", made[0].subject);
+    assert!(made[0].body.starts_with(&format!("id: {original}\n")), "{}", made[0].body);
+    s.ack_by(REPO, &copy.id, Some(S2)).unwrap();
+    assert_eq!(receipts_for(&s).len(), 1, "an ack again makes no second receipt");
+}
+
+#[test]
+fn an_original_older_than_the_repo_cursor_is_still_receipted_through_its_copy() {
+    // The original sits below the repo cursor, so only the copy (a new id above it) can be passed
+    // by a repo ack. The receipt must come from the copy, naming the id the sender holds.
+    let (s, now) = world(Duration::minutes(40));
+    let original = receipted(&s, S1, "old and receipted");
+    let newer = s.send(&msg(SENDER, REPO, "later repo mail")).unwrap();
+    s.ack(REPO, &newer).unwrap();
+    assert!(newer.as_str() > original.as_str());
+    let copy = s.drain_session(S1, now).unwrap().remove(0);
+
+    let made = s.ack(REPO, &copy.id).unwrap();
+
+    assert_eq!(made.len(), 1, "one receipt: {made:?}");
+    assert!(made[0].body.starts_with(&format!("id: {original}\n")), "{}", made[0].body);
+    assert_eq!(receipts_for(&s).len(), 1);
+}
+
+#[test]
+fn a_receipt_already_sent_for_the_original_is_not_sent_again_for_its_copy() {
+    // A file database, so the test can mark the original as already receipted from outside.
+    let dir = std::env::temp_dir().join(format!("amb-drain-receipt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("bus.db");
+    let s = Store::open(db.to_str().unwrap()).unwrap();
+    for a in [REPO, S1, SENDER] {
+        s.register(&reg(a)).unwrap();
+    }
+    let now = OffsetDateTime::now_utc();
+    s.note_subscription(S1, Some(REPO)).unwrap();
+    s.note_disconnect(S1, now - Duration::minutes(40)).unwrap();
+    let original = receipted(&s, S1, "receipted already");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE messages SET receipted_at = '2026-01-01T00:00:00.000Z' WHERE id = ?1", [&original])
+        .unwrap();
+    let copy = s.drain_session(S1, now).unwrap().remove(0);
+    assert!(s.ack(REPO, &copy.id).unwrap().is_empty());
+    assert!(receipts_for(&s).is_empty());
+}
+
+#[test]
+fn mail_that_arrived_while_drained_and_asked_for_a_receipt_is_receipted_once_with_its_own_id() {
+    let (s, now) = world(Duration::minutes(40));
+    s.drain_session(S1, now).unwrap();
+    let id = receipted(&s, S1, "to the dead name");
+    let made = s.ack(REPO, &id).unwrap();
+    assert_eq!(made.len(), 1);
+    assert!(made[0].subject.contains(&id));
 }
 
 #[test]

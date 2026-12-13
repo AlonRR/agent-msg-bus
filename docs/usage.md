@@ -309,6 +309,11 @@ What a session sees:
   <original id> -> <copy id> | from <sender> | kind <kind> | subject: <subject> | handled by <address> at <time>
   ```
 
+  Mail sent to the session's address while it was drained stays in the repo mailbox too: what the
+  repo has not acked is copied then (so it is unread there), and what it acked is listed with
+  `(kept in place)` in place of the copy id. A receipt asked for on a drained message is sent when
+  its copy is acked, and names the original id.
+
   The last column is `unread`, `handled by <address> at <time>`, `acked, handler not recorded` (an
   ack that named nobody) or `withdrawn by its sender`. Nothing can send as `broker/drain`, or with
   kind `drained`.

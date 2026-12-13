@@ -46,6 +46,10 @@ explicitly not part of it and can change in a patch.
   `handled_at` on the drained copies it passes. `withdraw`, `send --replaces` and `status` follow an
   original id to its copy. `read` shows `drained from`; `read <addr> --drained` lists every copy.
   `/messages` takes `drained=1`. The new message fields appear only when set.
+- Drain follow-ups: mail sent to a drained name stays in the repo mailbox after take-back (unread
+  ones are copied then; all are listed in the `drained` notice); a drained copy whose sender is the
+  repo address is no longer hidden by the echo filter; a receipt request travels to the copy and
+  the receipt names the original id, once.
 - `broker/drain` and kind `drained` are refused as a sender and a kind on `/send`, `/replace` and
   `/timer`, as the receipt address and kind are. `/ack` now binds `by` to the token's machine too.
 

@@ -388,6 +388,89 @@ fn a_duration_is_a_number_and_a_unit() {
     }
 }
 
+/// A database in which S1 left an hour ago with one unread message, and the repo exists.
+fn seed_gone_session(db: &std::path::Path) {
+
+    let s = Store::open(db.to_str().unwrap()).unwrap();
+    for a in [REPO, S1, SENDER] {
+        s.register(&agent_msg_bus::store::Registration {
+            addr: a.into(),
+            session_id: "s".into(),
+            machine: "machine-a".into(),
+            repo: "repo".into(),
+            cwd: "/w".into(),
+            pid: 1,
+            version: "t".into(),
+        })
+        .unwrap();
+    }
+    s.note_subscription(S1, Some(REPO)).unwrap();
+    s.note_disconnect(S1, OffsetDateTime::now_utc() - time::Duration::hours(1)).unwrap();
+    s.send(&agent_msg_bus::store::NewMessage {
+        from: SENDER.into(),
+        to: S1.into(),
+        kind: "fyi".into(),
+        subject: "left behind".into(),
+        body: String::new(),
+        reply_to: String::new(),
+    })
+    .unwrap();
+}
+
+/// Runs the real `serve` WITHOUT `--drain-after` for a few seconds and reports whether anything
+/// was drained in that time. The broker is shown to be up and answering throughout, so silence
+/// is not a dead broker. `None` when it lost its port to another test's broker.
+fn serve_without_flag_for_a_while(db: &std::path::Path, tokens: &std::path::Path) -> Option<bool> {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut broker = std::process::Command::new(env!("CARGO_BIN_EXE_agent-msg-bus"))
+        .args(["serve", "--listen", &format!("127.0.0.1:{port}"), "--db", db.to_str().unwrap()])
+        .args(["--tokens", tokens.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let c = Client::new(&format!("http://127.0.0.1:{port}"), TOKEN);
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    let (mut answered, mut drained, mut lost_port) = (false, false, false);
+    while std::time::Instant::now() < until {
+        lost_port = broker.try_wait().unwrap().is_some();
+        if lost_port {
+            break;
+        }
+        if let (Ok((repo, _)), Ok((own, _))) = (c.read_unread(REPO, 10), c.read_unread(S1, 10)) {
+            answered = true;
+            drained |= !repo.is_empty() || own.len() != 1;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = broker.kill();
+    let _ = broker.wait();
+    if lost_port {
+        return None;
+    }
+    assert!(answered, "the broker never answered, so its silence proves nothing");
+    Some(drained)
+}
+
+/// Off by default: with no `--drain-after`, a session address an hour past any grace is left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_real_serve_without_the_flag_never_drains() {
+    let dir = scratch("serve-off");
+    let db = dir.join("bus.db");
+    seed_gone_session(&db);
+    let tokens = dir.join("tokens.json");
+    let drained = blocking(move || {
+        for _attempt in 0..5 {
+            if let Some(d) = serve_without_flag_for_a_while(&db, &tokens) {
+                return d;
+            }
+        }
+        panic!("serve lost its port five times running");
+    })
+    .await;
+    assert!(!drained, "a broker started without --drain-after drained a session");
+}
+
 /// Runs the real `serve --drain-after 1s` on `db` and polls the repo mailbox until a copy shows up.
 /// `None` when the broker lost its port to another test's and exited: the caller tries a new one.
 fn serve_once_and_read_repo(db: &std::path::Path, tokens: &std::path::Path) -> Option<Vec<agent_msg_bus::store::Message>> {
@@ -432,32 +515,7 @@ fn serve_once_and_read_repo(db: &std::path::Path, tokens: &std::path::Path) -> O
 async fn the_real_serve_drains_with_the_flag_using_a_clock_from_before_it_started() {
     let dir = scratch("serve");
     let db = dir.join("bus.db");
-    {
-        let s = Store::open(db.to_str().unwrap()).unwrap();
-        for a in [REPO, S1, SENDER] {
-            s.register(&agent_msg_bus::store::Registration {
-                addr: a.into(),
-                session_id: "s".into(),
-                machine: "machine-a".into(),
-                repo: "repo".into(),
-                cwd: "/w".into(),
-                pid: 1,
-                version: "t".into(),
-            })
-            .unwrap();
-        }
-        s.note_subscription(S1, Some(REPO)).unwrap();
-        s.note_disconnect(S1, OffsetDateTime::now_utc() - time::Duration::hours(1)).unwrap();
-        s.send(&agent_msg_bus::store::NewMessage {
-            from: SENDER.into(),
-            to: S1.into(),
-            kind: "fyi".into(),
-            subject: "left behind".into(),
-            body: String::new(),
-            reply_to: String::new(),
-        })
-        .unwrap();
-    }
+    seed_gone_session(&db);
     let tokens = dir.join("tokens.json");
     let copies = blocking(move || {
         for _attempt in 0..5 {

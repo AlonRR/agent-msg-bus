@@ -766,13 +766,7 @@ impl Store {
             if repo_names.iter().any(|n| addr_matches(&m.to, n)) {
                 continue;
             }
-            let newest: Option<String> = self.conn.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0))?;
-            let (id, _) = mint_after(newest.as_deref(), now);
-            self.conn.execute(
-                "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, signed_by, drained_from, original_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![id, m.ts, m.from, repo, m.kind, m.subject, m.body, m.reply_to, m.signed_by, addr, m.id],
-            )?;
+            let id = self.refile(m, &repo, addr, now)?;
             new_ids.push(id);
         }
         if let Some(last) = pending.last() {
@@ -789,6 +783,27 @@ impl Store {
         self.conn.execute("UPDATE drainable SET drained_at = ?2 WHERE addr = ?1", params![addr, at])?;
         tx.commit()?;
         new_ids.iter().filter_map(|id| self.by_id(id).transpose()).collect()
+    }
+
+    /// Store a copy of `m` in the repo mailbox: a new id, so it is unread there, with `m`'s sender,
+    /// kind, subject, body, reply_to, ts and `signed_by`, and `drained_from` and `original_id`.
+    ///
+    /// A receipt request travels with it, unless the original was receipted already, so the copy's
+    /// ack makes the sender's receipt (which names the original id, see `issue_receipts`) once.
+    fn refile(&self, m: &Message, repo: &str, from_addr: &str, now: time::OffsetDateTime) -> Result<String> {
+        let newest: Option<String> = self.conn.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0))?;
+        let (id, _) = mint_after(newest.as_deref(), now);
+        let asked: bool = self.conn.query_row(
+            "SELECT receipt = 1 AND receipted_at IS NULL FROM messages WHERE id = ?1",
+            params![m.id],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, signed_by, drained_from, original_id, receipt)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![id, m.ts, m.from, repo, m.kind, m.subject, m.body, m.reply_to, m.signed_by, from_addr, m.id, asked],
+        )?;
+        Ok(id)
     }
 
     /// A session subscribed as `addr`. If it was drained, it takes its name back: the alias goes,
@@ -817,6 +832,36 @@ impl Store {
             })
             .ok();
         let Some((repo, Some(drained_at), noticed_to)) = row else { return Ok(None) };
+        // Mail sent to the dead name while it was drained belongs to the repo from the moment it was
+        // stored (D67 (a)), but once the alias goes the repo no longer answers to that name, so what
+        // the repo has not acked is copied now, like drained mail, and what it has acked stays where
+        // it is and is only reported. The session's cursor passes both: it is not its mail again.
+        let repo_cursor = self.cursor_of(&self.mailbox_of(&repo)?)?;
+        let late: Vec<Message> = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                  WHERE recipient = ?1 AND id > ?2 AND withdrawn_at IS NULL AND drained_from IS NULL
+                    AND id NOT IN (SELECT original_id FROM messages WHERE original_id IS NOT NULL)
+                  ORDER BY id ASC"
+            ))?;
+            let rows = stmt.query_map(params![addr, self.cursor_of(addr)?], message_row)?;
+            rows.collect::<Result<_>>()?
+        };
+        let mut kept: Vec<Message> = Vec::new();
+        for m in &late {
+            if m.id.as_str() > repo_cursor.as_str() {
+                self.refile(m, &repo, addr, now)?;
+            } else {
+                kept.push(self.by_id(&m.id)?.unwrap_or_else(|| m.clone()));
+            }
+        }
+        if let Some(last) = late.last() {
+            self.conn.execute(
+                "INSERT INTO cursors(addr, up_to) VALUES (?1, ?2)
+                 ON CONFLICT(addr) DO UPDATE SET up_to = ?2 WHERE ?2 > cursors.up_to",
+                params![addr, last.id],
+            )?;
+        }
         self.conn.execute("DELETE FROM aliases WHERE alias = ?1 AND target = ?2", params![addr, repo])?;
         let copies: Vec<Message> = {
             let mut stmt = self.conn.prepare(&format!(
@@ -830,14 +875,14 @@ impl Store {
             "UPDATE drainable SET drained_at = NULL, disconnected_at = NULL, noticed_to = ?2 WHERE addr = ?1",
             params![addr, copies.last().map(|c| c.id.clone()).unwrap_or(noticed_to)],
         )?;
-        if copies.is_empty() {
+        if copies.is_empty() && kept.is_empty() {
             tx.commit()?;
             return Ok(None);
         }
-        let repo_cursor = self.cursor_of(&self.mailbox_of(&repo)?)?;
         let one_line = |s: &str| s.replace(['\r', '\n'], " ");
-        let mut body = format!("drained {} message(s) from {addr} to {repo} at {drained_at}\n", copies.len());
-        for c in &copies {
+        let total = copies.len() + kept.len();
+        let mut body = format!("drained {total} message(s) from {addr} to {repo} at {drained_at}\n");
+        for c in copies.iter().chain(kept.iter()) {
             let state = if c.withdrawn_at.is_some() {
                 "withdrawn by its sender".to_string()
             } else if let Some(by) = &c.handled_by {
@@ -847,22 +892,24 @@ impl Store {
             } else {
                 "unread".to_string()
             };
+            // Mail the repo acked while the name was drained has no copy: it stays where it is.
+            let (original, copy) = match &c.original_id {
+                Some(o) => (o.as_str(), c.id.as_str()),
+                None => (c.id.as_str(), "(kept in place)"),
+            };
             body.push_str(&format!(
-                "{} -> {} | from {} | kind {} | subject: {} | {state}\n",
-                c.original_id.as_deref().unwrap_or("?"),
-                c.id,
+                "{original} -> {copy} | from {} | kind {} | subject: {} | {state}\n",
                 c.from,
                 c.kind,
                 one_line(&c.subject),
             ));
         }
-        let _ = now;
         let id = self.insert(
             &NewMessage {
                 from: DRAIN_FROM.into(),
                 to: addr.into(),
                 kind: DRAIN_KIND.into(),
-                subject: format!("drained: {} message(s) moved to {repo}", copies.len()),
+                subject: format!("drained: {total} message(s) moved to {repo}"),
                 body,
                 reply_to: String::new(),
             },
@@ -1394,7 +1441,8 @@ impl Store {
         let mut stmt = self.conn.prepare(
             &format!("SELECT {MESSAGE_COLS}
                FROM messages
-              WHERE id > ?1 AND withdrawn_at IS NULL AND (sender <> ?2 OR kind = 'timer')
+              WHERE id > ?1 AND withdrawn_at IS NULL
+                AND (sender <> ?2 OR kind = 'timer' OR drained_from IS NOT NULL)
                 AND id NOT IN (SELECT original_id FROM messages WHERE original_id IS NOT NULL)
               ORDER BY id ASC"),
         )?;
@@ -1494,7 +1542,11 @@ impl Store {
         let copies: Vec<(String, String)> = {
             let mut stmt = self.conn.prepare(
                 "SELECT id, recipient FROM messages
-                  WHERE drained_from IS NOT NULL AND handled_by IS NULL AND id > ?1 AND id <= ?2",
+                  WHERE handled_by IS NULL AND id > ?1 AND id <= ?2
+                    AND (drained_from IS NOT NULL
+                         OR (recipient IN (SELECT addr FROM drainable WHERE drained_at IS NOT NULL)
+                             AND id > COALESCE((SELECT up_to FROM cursors WHERE cursors.addr = messages.recipient), '')
+                             AND id NOT IN (SELECT original_id FROM messages WHERE original_id IS NOT NULL)))",
             )?;
             let rows = stmt.query_map(params![before, up_to], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<Result<_>>()?
@@ -1517,26 +1569,30 @@ impl Store {
     /// Never for a withdrawn message: it was taken back, so nobody read it. A message a mailbox
     /// received that was addressed to a pattern is receipted by whichever mailbox acks it first.
     fn issue_receipts(&self, owner: &str, before: &str, up_to: &str) -> Result<Vec<String>> {
-        let flagged: Vec<(String, String, String, String)> = {
+        let flagged: Vec<(String, String, String, String, Option<String>)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, sender, recipient, subject FROM messages
+                "SELECT id, sender, recipient, subject, original_id FROM messages
                   WHERE receipt = 1 AND receipted_at IS NULL AND withdrawn_at IS NULL
                     AND id > ?1 AND id <= ?2 AND sender <> ?3
+                    AND id NOT IN (SELECT original_id FROM messages WHERE original_id IS NOT NULL)
                   ORDER BY id ASC",
             )?;
             let rows = stmt.query_map(params![before, up_to, owner], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?;
             rows.collect::<Result<_>>()?
         };
         let names = self.names_for(owner)?;
         let now = ts_of(time::OffsetDateTime::now_utc());
         let mut made = Vec::new();
-        for (id, sender, recipient, subject) in flagged {
+        for (copy_id, sender, recipient, subject, original) in flagged {
             if !names.iter().any(|n| addr_matches(&recipient, n)) {
                 continue;
             }
-            self.conn.execute("UPDATE messages SET receipted_at = ?1 WHERE id = ?2", params![now, id])?;
+            self.conn.execute("UPDATE messages SET receipted_at = ?1 WHERE id = ?2", params![now, copy_id])?;
+            // A drained copy is receipted under the id its sender holds: the original's.
+            let id = original.unwrap_or(copy_id);
+            self.conn.execute("UPDATE messages SET receipted_at = ?1 WHERE id = ?2 AND receipted_at IS NULL", params![now, id])?;
             let receipt = NewMessage {
                 from: RECEIPT_FROM.into(),
                 to: sender,
