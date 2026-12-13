@@ -1409,12 +1409,12 @@ async fn relay(listen: &str, broker: &str, token: &str, ca_file: &str) {
             }
             t = agent_msg_bus::restart::wait_for_restart(s, &own, skip.as_deref()) => t,
         };
+        // Logged before the launch: on Unix the launch replaces this process and never returns,
+        // so a line written after it would never be written (CI, 13 Dec 2026).
+        eprintln!("relay: restarting onto {target} (this relay is {own})");
         match agent_msg_bus::restart::launch_successor(&s.installed) {
             Ok(Some(mut child)) => {
-                eprintln!(
-                    "relay: restarting onto {target} (this relay is {own}); successor pid {}",
-                    child.id()
-                );
+                eprintln!("relay: successor pid {}", child.id());
                 let (l, t) = (listen.to_string(), target.clone());
                 let up = tokio::task::spawn_blocking(move || agent_msg_bus::restart::successor_is_up(&l, &t))
                     .await
