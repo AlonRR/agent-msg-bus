@@ -245,8 +245,10 @@ in [usage.md, "Keeping a machine current"](usage.md).
 
 - **The binary** (client, hook and relay are one file): the SessionStart hook starts
   `self-update --auto` in the background, at most once per 6 hours per machine, which installs the
-  latest GitHub release of `update_repo` if it is newer and verifies (hash, then `--version` equal to
-  the tag). A new **minor** waits until the broker reports it. Off: `AMB_AUTO_UPDATE=0` or
+  latest GitHub release of `update_repo` if it is newer and verifies (the owner's SSH signature on the
+  tag, the hash, the build's GitHub attestation for the tag's commit, then `--version` equal to the
+  tag). A machine needs `ssh-keygen`, and `gh` logged in, or it skips the attempt
+  ([usage.md](usage.md), "From the latest GitHub release"). A new **minor** waits until the broker reports it. Off: `AMB_AUTO_UPDATE=0` or
   `"auto_update": false`.
 - **The relay** restarts itself onto a newer installed build. See below.
 - **The mod** follows the `release` branch when the machine was set up that way:

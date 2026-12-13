@@ -6,8 +6,9 @@ name: release
 # Push at most three tags at a time. GitHub creates no push event for any tag in a push of more
 # than three ("Events will not be created for tags when more than three tags are pushed at once",
 # its workflow-events reference), so none of them builds. On 21 Oct 2026 eight tags pushed together
-# started no release at all. A tag that missed its build is built by running this by hand:
-#   gh workflow run release.yml -f tag=vX.Y.Z
+# started no release at all. A tag that missed its build is built by running this by hand, ON the
+# tag, because the attestation records the ref it ran on and clients require refs/tags/vX.Y.Z:
+#   gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
 on:
   push:
     tags: ['v*.*.*']
@@ -19,6 +20,8 @@ on:
 
 permissions:
   contents: write # create the Release and upload assets
+  id-token: write # sign the build attestation (clients check it: docs/usage.md)
+  attestations: write # store it
 
 env:
   CARGO_TERM_COLOR: always
@@ -103,6 +106,14 @@ jobs:
           mkdir -p dist
           cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
           cd dist && sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
+
+      # A GitHub artifact attestation (SLSA build provenance) for the binary, signed by this workflow
+      # run. `self-update` checks it with `gh attestation verify`, pinned to this file and to the
+      # tag's ref, and compares the attested commit with the commit of the owner's signed tag.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/${{ matrix.artifact }}
 
       - name: Publish / update release
         env:

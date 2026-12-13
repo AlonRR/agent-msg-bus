@@ -7,6 +7,7 @@ pub mod client;
 pub mod hook;
 pub mod identity;
 pub mod job;
+pub mod provenance;
 pub mod hub;
 pub mod relay;
 pub mod restart;

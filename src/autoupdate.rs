@@ -9,12 +9,16 @@
 //! session, so it never has a person to tell; it says what it did on stdout and exits 0.
 //!
 //! **Trust.** The downloaded binary is installed only if (1) it hashes to the release's own
-//! `.sha256` asset, (2) it runs and reports exactly the release tag as its version, and (3) the tag
-//! is newer than what is installed. (1) catches a damaged or truncated download, (2) a wrong asset
-//! under a right tag; neither is a defence against a compromised release, which the hash shares a
-//! host with. HTTPS verifies certificates against the public roots (`crate::tls`); plain `http` is
-//! accepted only for a loopback address, which is what the tests' fake API is.
+//! `.sha256` asset, (2) it runs and reports exactly the release tag as its version, (3) the tag
+//! is newer than what is installed, and (4) `crate::provenance` proves the release tag is signed
+//! by the owner's pinned key and the binary carries a GitHub build attestation from this
+//! repository's release workflow for that tag's commit. (1) catches a damaged or truncated
+//! download and (2) a wrong asset under a right tag; neither defends against a compromised release,
+//! which the hash shares a host with. (4) does: an attacker must hold the owner's signing key AND
+//! run the workflow. HTTPS verifies certificates against the public roots (`crate::tls`); plain
+//! `http` is accepted only for a loopback address, which is what the tests' fake API is.
 
+use crate::provenance::Stop;
 use crate::update::{apply, plan, tidy, version_of, version_triple, KEEP_OLD};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -57,6 +61,11 @@ pub fn platform_asset() -> Option<&'static str> {
 fn raw_config() -> Option<serde_json::Value> {
     let raw = std::fs::read_to_string(crate::hook::config_path()).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// A string value from the config file, by key (`update_signers`, ...).
+pub fn config_value(key: &str) -> Option<String> {
+    raw_config().and_then(|c| c.get(key).and_then(|v| v.as_str()).map(str::to_string))
 }
 
 fn falsey(s: &str) -> bool {
@@ -436,13 +445,69 @@ pub fn run(
     if let Err(e) = std::fs::create_dir_all(&work) {
         return Outcome::Failed(format!("cannot create {}: {e}", work.display()));
     }
-    let result = download_and_install(&agent, &release, bin_url, sha_url, &work.join(asset), to);
+    let result = download_and_install(&agent, api, repo, &release, bin_url, sha_url, &work.join(asset), to);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
 
+/// What a refused or skipped proof is as an outcome.
+fn stopped(s: Stop) -> Outcome {
+    match s {
+        Stop::Skip(why) => Outcome::Nothing(why),
+        Stop::Refuse(why) => Outcome::Failed(why),
+    }
+}
+
+/// The commit the release's tag points at, once the tag is proven to be the owner's: the tag's ref
+/// and then its tag object from the git database, whose signed payload `ssh-keygen` checks.
+fn proven_tag_commit(
+    agent: &ureq::Agent,
+    api: &str,
+    repo: &str,
+    tag: &str,
+    work: &Path,
+) -> Result<String, Stop> {
+    let signers = crate::provenance::signers()?;
+    let get = |url: String| -> Result<serde_json::Value, Stop> {
+        let body = fetch(agent, &url, 1024 * 1024).map_err(|e| {
+            Stop::Refuse(format!(
+                "cannot read the release tag {tag} from GitHub: {}",
+                match e {
+                    Fetch::Status(c) => format!("status {c}"),
+                    Fetch::Other(s) => s,
+                }
+            ))
+        })?;
+        serde_json::from_slice(&body)
+            .map_err(|e| Stop::Refuse(format!("GitHub's answer for the release tag {tag} is not JSON: {e}")))
+    };
+    let r = get(format!("{api}/repos/{repo}/git/ref/tags/{tag}"))?;
+    // An exact ref is an object; a prefix match is a list, from which only the exact name counts.
+    let r = match &r {
+        serde_json::Value::Array(a) => {
+            a.iter().find(|x| x.get("ref").and_then(|n| n.as_str()) == Some(&format!("refs/tags/{tag}")))
+        }
+        one => Some(one),
+    }
+    .ok_or_else(|| Stop::Refuse(format!("GitHub has no ref for the release tag {tag}; nothing installed")))?;
+    let (kind, sha) = (
+        r.pointer("/object/type").and_then(|x| x.as_str()).unwrap_or(""),
+        r.pointer("/object/sha").and_then(|x| x.as_str()).unwrap_or(""),
+    );
+    if kind != "tag" || sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Stop::Refuse(format!(
+            "the release tag {tag} is not an annotated tag, so it carries no signature; nothing installed"
+        )));
+    }
+    let obj = get(format!("{api}/repos/{repo}/git/tags/{sha}"))?;
+    crate::provenance::verify_tag_signature(tag, &obj, &signers, work)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn download_and_install(
     agent: &ureq::Agent,
+    api: &str,
+    repo: &str,
     release: &Release,
     bin_url: &str,
     sha_url: &str,
@@ -459,6 +524,15 @@ fn download_and_install(
     };
     let Some(expected) = parse_sha256(&sha_text) else {
         return Outcome::Failed("the .sha256 asset does not start with a SHA-256 hash".into());
+    };
+    // The owner's signature on the tag, before the large download. Both tools must be there first.
+    let work = file.parent().unwrap_or(Path::new("."));
+    if let Err(s) = crate::provenance::tools_available() {
+        return stopped(s);
+    }
+    let commit = match proven_tag_commit(agent, api, repo, &release.tag, work) {
+        Ok(c) => c,
+        Err(s) => return stopped(s),
     };
     let bytes = match fetch(agent, bin_url, MAX_DOWNLOAD) {
         Ok(b) => b,
@@ -478,6 +552,10 @@ fn download_and_install(
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755));
+    }
+    // The build must be attested as made by this repository's release workflow from that commit.
+    if let Err(s) = crate::provenance::verify_attestation(file, repo, &release.tag, &commit) {
+        return stopped(s);
     }
     // Ask the download what it is before it goes anywhere: it must be exactly the tag.
     let p = match plan(file, to) {

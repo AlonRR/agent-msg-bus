@@ -31,6 +31,22 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Verified self-update (D90 (a))
+
+- **`self-update` from GitHub proves the release before installing it.** The release tag must be an
+  annotated tag with an SSH signature by the owner's key pinned in the binary
+  (`src/provenance.rs`), checked locally with `ssh-keygen -Y verify`, not by GitHub's `verified`
+  flag; and `gh attestation verify` must find a build attestation from this repository's
+  `release.yml` on `refs/tags/<tag>` for the commit the signed tag names. Either unproven: nothing
+  is installed, logged `failed: <reason>`. `gh` or `ssh-keygen` missing, or `gh` not logged in
+  (it asks for a login even for a public repository): `skipped: ...`, tried again in 6 hours.
+  New config key `update_signers` (an `allowed_signers` file) for key rotation; `AMB_GH` and
+  `AMB_SSH_KEYGEN` for tests. **A machine now needs `gh` logged in and `ssh-keygen`**
+  (docs/usage.md).
+- **The release workflow attests each binary** (`actions/attest-build-provenance`, with
+  `id-token: write` and `attestations: write`). Releases before the first one built with this step
+  carry no attestation: a client with this change refuses to update to them.
+
 ### Automatic broker update, the repository's side (docs/broker-auto-update.md)
 
 - **`swap-broker.sh` can rehearse and check itself.** Off unless set: `AMB_REHEARSE=1` proves the new

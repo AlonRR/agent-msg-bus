@@ -61,6 +61,151 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+// ---- the owner's key, and a gh that answers `attestation verify` -----------------------------------
+//
+// The key the client trusts is thrown away with the test run: ssh-keygen makes it in a temp folder
+// when the first test needs it, and the config's `update_signers` points the client at it. The
+// compiled-in key is checked against the real v0.5.1 tag in src/provenance.rs's own tests.
+
+const COMMIT: &str = "1111111111111111111111111111111111111111";
+const OTHER_COMMIT: &str = "2222222222222222222222222222222222222222";
+const TAG_OBJECT: &str = "3333333333333333333333333333333333333333";
+const SIGNER_PRINCIPAL: &str = "agent-msg-bus-release";
+
+struct Keys {
+    /// An allowed_signers file holding the trusted public key only.
+    signers: PathBuf,
+    trusted: PathBuf,
+    other: PathBuf,
+}
+
+fn unique() -> usize {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+fn keys() -> &'static Keys {
+    static K: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
+    K.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("amb-autoupdate-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str| {
+            let f = dir.join(name);
+            let st = Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-C", "throwaway-test-key", "-f"])
+                .arg(&f)
+                .status()
+                .expect("ssh-keygen is needed to run these tests");
+            assert!(st.success());
+            f
+        };
+        let trusted = make("trusted");
+        let other = make("other");
+        let public = std::fs::read_to_string(dir.join("trusted.pub")).unwrap();
+        let signers = dir.join("allowed_signers");
+        std::fs::write(&signers, format!("{SIGNER_PRINCIPAL} namespaces=\"git\" {}", public.trim())).unwrap();
+        Keys { signers, trusted, other }
+    })
+}
+
+/// What `git tag -s` would have signed: the tag object without its signature.
+fn tag_payload(tag: &str, commit: &str) -> String {
+    format!("object {commit}\ntype commit\ntag {tag}\ntagger T <t@example.invalid> 1797183800 +0200\n\n{tag}\n")
+}
+
+fn sign(key: &Path, payload: &str) -> String {
+    let f = std::env::temp_dir().join(format!("amb-autoupdate-payload-{}-{}", std::process::id(), unique()));
+    std::fs::write(&f, payload).unwrap();
+    let st = Command::new("ssh-keygen").args(["-Y", "sign", "-n", "git", "-f"]).arg(key).arg(&f).output().unwrap();
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let mut sig = f.clone().into_os_string();
+    sig.push(".sig");
+    std::fs::read_to_string(sig).unwrap()
+}
+
+/// How the release's tag is signed.
+#[derive(Clone, Copy, PartialEq)]
+enum Signing {
+    /// By the pinned key.
+    Trusted,
+    OtherKey,
+    Unsigned,
+    /// A lightweight tag: the ref points straight at the commit.
+    Lightweight,
+    /// Validly signed, then one byte of the payload changed, while the API still says `verified`.
+    Tampered,
+    /// A genuine signature by the pinned key on a different tag's object (a replay).
+    WrongTag,
+}
+
+/// What the stand-in `gh` does when asked to verify an attestation.
+#[derive(Clone, Copy, PartialEq)]
+enum Gh {
+    /// Attests the tag's commit, from the right workflow, on the tag's ref.
+    Good,
+    AttestsOtherCommit,
+    /// Verification fails: no attestation for the file.
+    Fails,
+    /// gh is installed and not logged in (its exit code 4).
+    NotLoggedIn,
+    /// No gh at all.
+    Missing,
+}
+
+fn make_gh(spec: &Spec) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("amb-autoupdate-gh-{}-{}", std::process::id(), unique()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let attested = if spec.gh == Gh::AttestsOtherCommit { OTHER_COMMIT } else { COMMIT };
+    let out = serde_json::json!([{ "verificationResult": { "signature": { "certificate": {
+        "sourceRepositoryDigest": attested,
+        "sourceRepositoryRef": format!("refs/tags/{}", spec.tag),
+        "sourceRepositoryURI": format!("https://github.com/{REPO}"),
+        "buildSignerURI": format!("https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/{}", spec.tag),
+    }}}}]);
+    let (json, rc, err) = match spec.gh {
+        Gh::Fails => (String::new(), 1, "Error: no attestations found\n"),
+        Gh::NotLoggedIn => (
+            String::new(),
+            4,
+            "To get started with GitHub CLI, please run:  gh auth login\n",
+        ),
+        _ => (out.to_string(), 0, ""),
+    };
+    std::fs::write(dir.join("out.json"), json).unwrap();
+    std::fs::write(dir.join("rc.txt"), rc.to_string()).unwrap();
+    if !err.is_empty() {
+        std::fs::write(dir.join("err.txt"), err).unwrap();
+    }
+    #[cfg(windows)]
+    let script = {
+        let p = dir.join("gh.cmd");
+        std::fs::write(
+            &p,
+            "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo gh version 0.0.0-fake\r\n  exit /b 0\r\n)\r\n\
+             echo %* > \"%~dp0args.txt\"\r\nif exist \"%~dp0err.txt\" type \"%~dp0err.txt\" 1>&2\r\n\
+             type \"%~dp0out.json\"\r\nset /p RC=<\"%~dp0rc.txt\"\r\nexit /b %RC%\r\n",
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(unix)]
+    let script = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("gh");
+        std::fs::write(
+            &p,
+            "#!/bin/sh\nd=$(dirname \"$0\")\n[ \"$1\" = \"--version\" ] && { echo gh version 0.0.0-fake; exit 0; }\n\
+             echo \"$@\" > \"$d/args.txt\"\n[ -f \"$d/err.txt\" ] && cat \"$d/err.txt\" >&2\ncat \"$d/out.json\"\n\
+             exit $(cat \"$d/rc.txt\")\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    (script, dir)
+}
+
 #[derive(Clone)]
 struct Spec {
     tag: String,
@@ -72,6 +217,10 @@ struct Spec {
     /// The `.sha256` file's content.
     sha_file: String,
     api_delay: Duration,
+    signing: Signing,
+    gh: Gh,
+    /// The client is pointed at an ssh-keygen that does not exist.
+    no_ssh_keygen: bool,
 }
 
 impl Spec {
@@ -86,6 +235,9 @@ impl Spec {
             asset,
             sha_file,
             api_delay: Duration::ZERO,
+            signing: Signing::Trusted,
+            gh: Gh::Good,
+            no_ssh_keygen: false,
         }
     }
 }
@@ -93,14 +245,24 @@ impl Spec {
 struct Fake {
     base: String,
     hits: Arc<Mutex<Vec<String>>>,
+    /// Environment the client is started with to reach this fake's gh and ssh-keygen.
+    env: Vec<(&'static str, std::ffi::OsString)>,
+    gh_dir: PathBuf,
 }
 
 impl Fake {
     fn count(&self, needle: &str) -> usize {
         self.hits.lock().unwrap().iter().filter(|h| h.contains(needle)).count()
     }
+    fn exact(&self, path: &str) -> usize {
+        self.hits.lock().unwrap().iter().filter(|h| h.as_str() == path).count()
+    }
     fn total(&self) -> usize {
         self.hits.lock().unwrap().len()
+    }
+    /// The arguments the stand-in gh was last run with to verify, if it was.
+    fn gh_args(&self) -> Option<String> {
+        std::fs::read_to_string(self.gh_dir.join("args.txt")).ok().map(|s| s.trim().to_string())
     }
 }
 
@@ -110,10 +272,55 @@ fn serve(spec: Spec) -> Fake {
     let base = format!("http://127.0.0.1:{port}");
     let hits = Arc::new(Mutex::new(Vec::new()));
     let (b2, h2) = (base.clone(), hits.clone());
+
+    // The tag, as GitHub's git database serves it.
+    let k = keys();
+    let signed = |key: &Path, payload: &str| (payload.to_string(), sign(key, payload));
+    let tag_ref = if spec.signing == Signing::Lightweight {
+        serde_json::json!({"ref": format!("refs/tags/{}", spec.tag), "object": {"sha": COMMIT, "type": "commit"}})
+    } else {
+        serde_json::json!({"ref": format!("refs/tags/{}", spec.tag), "object": {"sha": TAG_OBJECT, "type": "tag"}})
+    };
+    let own = tag_payload(&spec.tag, COMMIT);
+    let verification = match spec.signing {
+        Signing::Trusted => {
+            let (p, s) = signed(&k.trusted, &own);
+            serde_json::json!({"verified": true, "reason": "valid", "payload": p, "signature": s})
+        }
+        Signing::OtherKey => {
+            let (p, s) = signed(&k.other, &own);
+            serde_json::json!({"verified": true, "reason": "valid", "payload": p, "signature": s})
+        }
+        Signing::Tampered => {
+            let (_, s) = signed(&k.trusted, &own);
+            let p = own.replace("tagger T", "tagger X");
+            serde_json::json!({"verified": true, "reason": "valid", "payload": p, "signature": s})
+        }
+        Signing::WrongTag => {
+            let (p, s) = signed(&k.trusted, &tag_payload("v0.0.9", COMMIT));
+            serde_json::json!({"verified": true, "reason": "valid", "payload": p, "signature": s})
+        }
+        Signing::Unsigned | Signing::Lightweight => {
+            serde_json::json!({"verified": false, "reason": "unsigned", "payload": null, "signature": null})
+        }
+    };
+    let tag_object = serde_json::json!({
+        "sha": TAG_OBJECT, "tag": spec.tag,
+        "object": {"sha": COMMIT, "type": "commit"},
+        "verification": verification,
+    });
+    let (gh, gh_dir) = make_gh(&spec);
+    let mut env: Vec<(&'static str, std::ffi::OsString)> = Vec::new();
+    env.push(("AMB_GH", if spec.gh == Gh::Missing { gh_dir.join("no-such-gh").into() } else { gh.into() }));
+    if spec.no_ssh_keygen {
+        env.push(("AMB_SSH_KEYGEN", gh_dir.join("no-such-ssh-keygen").into()));
+    }
+
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut s) = conn else { continue };
             let (spec, base, hits) = (spec.clone(), b2.clone(), h2.clone());
+            let (tag_ref, tag_object) = (tag_ref.clone(), tag_object.clone());
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).unwrap_or(0);
@@ -121,7 +328,11 @@ fn serve(spec: Spec) -> Fake {
                 let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
                 hits.lock().unwrap().push(path.clone());
                 let (status, ctype, body): (u16, &str, Vec<u8>) =
-                    if path == format!("/repos/{REPO}/releases/latest") {
+                    if path == format!("/repos/{REPO}/git/ref/tags/{}", spec.tag) {
+                        (200, "application/json", tag_ref.to_string().into_bytes())
+                    } else if path == format!("/repos/{REPO}/git/tags/{TAG_OBJECT}") {
+                        (200, "application/json", tag_object.to_string().into_bytes())
+                    } else if path == format!("/repos/{REPO}/releases/latest") {
                         std::thread::sleep(spec.api_delay);
                         if spec.api_status != 200 {
                             (spec.api_status, "application/json", b"{\"message\":\"nope\"}".to_vec())
@@ -155,7 +366,7 @@ fn serve(spec: Spec) -> Fake {
             });
         }
     });
-    Fake { base, hits }
+    Fake { base, hits, env, gh_dir }
 }
 
 /// A broker that answers `/health` with `version` (or with no version at all), on loopback.
@@ -189,8 +400,9 @@ fn write_config(home: &Path, broker_url: &str) {
     std::fs::create_dir_all(home.join(".agent-msg-bus")).unwrap();
     std::fs::write(
         home.join(".agent-msg-bus").join("config.json"),
-        serde_json::json!({"url": broker_url, "machine": "m", "token": "t", "relay": "127.0.0.1:1"})
-            .to_string(),
+        serde_json::json!({"url": broker_url, "machine": "m", "token": "t", "relay": "127.0.0.1:1",
+                           "update_signers": keys().signers})
+        .to_string(),
     )
     .unwrap();
 }
@@ -214,9 +426,14 @@ fn cmd(home: &Path, fake: Option<&Fake>) -> Command {
         .env_remove("AMB_AUTO_UPDATE")
         .env_remove("AMB_INSTALLED_BINARY")
         .env_remove("AMB_GITHUB_API")
+        .env_remove("AMB_GH")
+        .env_remove("AMB_SSH_KEYGEN")
         .stdin(Stdio::null());
     if let Some(f) = fake {
         c.env("AMB_GITHUB_API", &f.base);
+        for (k, v) in &f.env {
+            c.env(k, v);
+        }
     }
     c
 }
@@ -706,4 +923,124 @@ fn whoami_json_keeps_its_keys() {
     let out = cmd(&d, None).env("AMB_INSTALLED_BINARY", &to).args(["whoami", "--json"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v.get("update").is_none(), "the pinned key set grew: {v}");
+}
+
+// ---- a release is installed only when its build and its tag are both proven ----------------------
+//
+// D90 (a): the build must carry a GitHub artifact attestation from this repo's release workflow for
+// the tag's own commit, and the tag must carry an SSH signature by the pinned owner key, verified
+// here with ssh-keygen, not taken from GitHub's `verified` flag. If either cannot be proven nothing
+// is installed; if a tool needed to prove it is not there, the attempt is `skipped`, not `failed`.
+
+const SKIP_GH: &str = "skipped: gh not available to verify the build's attestation";
+const SKIP_KEYGEN: &str = "skipped: ssh-keygen not available to verify the release tag's signature";
+
+/// Run one `--auto` attempt against `spec`; return the last log line, whether the install changed,
+/// and the fake.
+fn attempt(name: &str, spec: Spec) -> (String, bool, Fake) {
+    let d = scratch(name);
+    let to = fake_installed(&d, "0.0.1");
+    let before = std::fs::read(&to).unwrap();
+    let fake = serve(spec);
+    self_update(&d, &fake, &to, &["--auto"]);
+    let changed = std::fs::read(&to).unwrap() != before;
+    (last_log(&to), changed, fake)
+}
+
+#[test]
+fn a_release_with_a_proven_build_and_a_proven_tag_is_installed_and_gh_is_asked_the_right_thing() {
+    let (log, changed, fake) = attempt("prov-good", Spec::good());
+    assert!(changed, "refused a release that proves both: {log}");
+    assert!(log.contains(&format!("| installed 0.0.1 -> {VERSION} |")), "{log}");
+    let args = fake.gh_args().expect("gh was never asked to verify");
+    let tag = format!("v{VERSION}");
+    for want in [
+        "attestation verify".to_string(),
+        format!("--repo {REPO}"),
+        format!("--signer-workflow {REPO}/.github/workflows/release.yml"),
+        format!("--source-ref refs/tags/{tag}"),
+        "--format json".to_string(),
+    ] {
+        assert!(args.contains(&want), "gh was run without `{want}`: {args}");
+    }
+}
+
+#[test]
+fn a_build_gh_cannot_verify_is_refused() {
+    let mut spec = Spec::good();
+    spec.gh = Gh::Fails;
+    let (log, changed, fake) = attempt("prov-gh-fails", spec);
+    assert!(!changed, "installed a build whose attestation did not verify");
+    assert!(log.contains("| failed: ") && log.contains("attestation"), "{log}");
+    assert_eq!(fake.exact(&format!("/dl/{}", asset_name())), 1, "the binary is fetched, then refused");
+}
+
+#[test]
+fn a_build_attested_for_another_commit_than_the_tags_is_refused() {
+    let mut spec = Spec::good();
+    spec.gh = Gh::AttestsOtherCommit;
+    let (log, changed, _) = attempt("prov-commit", spec);
+    assert!(!changed, "installed a build attested for a different commit");
+    assert!(log.contains("| failed: ") && log.contains("commit"), "{log}");
+    assert!(log.contains(OTHER_COMMIT) && log.contains(COMMIT), "does not name both commits: {log}");
+}
+
+#[test]
+fn without_gh_the_attempt_is_skipped_and_nothing_is_downloaded_or_installed() {
+    for (name, gh) in [("missing", Gh::Missing), ("not-logged-in", Gh::NotLoggedIn)] {
+        let mut spec = Spec::good();
+        spec.gh = gh;
+        let (log, changed, fake) = attempt(&format!("prov-nogh-{name}"), spec);
+        assert!(!changed, "{name}: installed without proving the attestation");
+        assert!(log.contains(&format!("| {SKIP_GH} |")), "{name}: {log}");
+        if gh == Gh::Missing {
+            assert_eq!(fake.exact(&format!("/dl/{}", asset_name())), 0, "{name}: fetched the binary for nothing");
+        }
+    }
+}
+
+#[test]
+fn a_tag_that_is_not_signed_by_the_pinned_key_is_refused() {
+    for (name, signing) in [
+        ("unsigned", Signing::Unsigned),
+        ("lightweight", Signing::Lightweight),
+        ("other-key", Signing::OtherKey),
+        ("tampered", Signing::Tampered),
+        ("wrong-tag", Signing::WrongTag),
+    ] {
+        let mut spec = Spec::good();
+        spec.signing = signing;
+        let (log, changed, fake) = attempt(&format!("prov-tag-{name}"), spec);
+        assert!(!changed, "{name}: installed a release whose tag is not the owner's");
+        assert!(log.contains("| failed: ") && log.contains("signature"), "{name}: {log}");
+        assert_eq!(fake.exact(&format!("/dl/{}", asset_name())), 0, "{name}: fetched the binary anyway");
+        assert!(fake.gh_args().is_none(), "{name}: asked gh before the tag was proven");
+    }
+}
+
+#[test]
+fn without_ssh_keygen_the_attempt_is_skipped() {
+    let mut spec = Spec::good();
+    spec.no_ssh_keygen = true;
+    let (log, changed, _) = attempt("prov-nokeygen", spec);
+    assert!(!changed, "installed without proving the tag's signature");
+    assert!(log.contains(&format!("| {SKIP_KEYGEN} |")), "{log}");
+}
+
+#[test]
+fn an_update_signers_file_that_cannot_be_read_refuses_rather_than_falling_back() {
+    let d = scratch("prov-badsigners");
+    let to = fake_installed(&d, "0.0.1");
+    let before = std::fs::read(&to).unwrap();
+    write_config(&d, modern_broker());
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(d.join(".agent-msg-bus").join("config.json")).unwrap()).unwrap();
+    cfg["update_signers"] = serde_json::json!(d.join("no-such-file").display().to_string());
+    std::fs::write(d.join(".agent-msg-bus").join("config.json"), cfg.to_string()).unwrap();
+
+    self_update(&d, &serve(Spec::good()), &to, &["--auto"]);
+
+    assert_eq!(std::fs::read(&to).unwrap(), before);
+    let l = last_log(&to);
+    assert!(l.contains("| failed: ") && l.contains("update_signers"), "{l}");
 }

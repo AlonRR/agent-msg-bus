@@ -143,9 +143,33 @@ With no explicit source, `self-update` reads the latest release of `update_repo`
 
 1. the release is not a draft or a prerelease and its tag is `vX.Y.Z`;
 2. the tag is **newer** than the installed version (never a downgrade);
-3. the download hashes to the `.sha256` asset;
-4. the downloaded binary, run with `--version`, reports exactly the tag;
-5. the minor-version rule above allows it.
+3. **the release tag is the owner's:** an annotated tag whose SSH signature verifies, with
+   `ssh-keygen -Y verify`, against the owner's key pinned in the binary (GitHub's own `verified`
+   flag is not read), and whose signed payload names this tag;
+4. the download hashes to the `.sha256` asset;
+5. **the build is from that tag:** `gh attestation verify` finds a GitHub build attestation for the
+   download made by this repository's `.github/workflows/release.yml` on `refs/tags/<tag>`, and
+   the commit it attests is the commit the signed tag names;
+6. the downloaded binary, run with `--version`, reports exactly the tag;
+7. the minor-version rule above allows it.
+
+Steps 3 and 5 need two tools on the machine, and `gh` **logged in**: `ssh-keygen` (OpenSSH 8.0 or
+later; present with Git for Windows and in the Windows OpenSSH client) and the GitHub CLI `gh`.
+`gh attestation verify` asks for a login even for a public repository: with no login it stops before
+any request, saying `gh auth login` (exit 4), and a rejected token is HTTP 401. Any token that
+`gh` accepts will do (`gh auth login`, or `GH_TOKEN` in the environment of whatever starts the
+session); it needs no scope for a public repository. A machine without `gh`, without a login, or
+without `ssh-keygen` does not update: the attempt is logged `skipped: gh not available to verify the
+build's attestation` (or `skipped: ssh-keygen not available to verify the release tag's signature`),
+nothing is installed, and it is tried again 6 hours later. A tag that is unsigned, signed by another key,
+or altered, a build with no valid attestation, and an attestation for another commit are each
+`failed: <reason>` and install nothing. The tag is checked before the binary is downloaded.
+
+`update_signers` in the config names an `allowed_signers` file to trust instead of the compiled-in
+key, which is how a key rotation reaches a machine before a build that carries the new key. One
+line: `agent-msg-bus-release namespaces="git" <public key>`. A file that cannot be read is a refusal,
+not a fall back to the compiled-in key. A release built by hand with `gh workflow run release.yml`
+must be run on the tag (`--ref vX.Y.Z`), or its attestation names a branch and clients refuse it.
 
 It then swaps by the same rename-aside as `update`: nothing running is killed. HTTPS verifies
 certificates against the public roots. 403 and 429 (GitHub's rate limit is 60 requests an hour per
@@ -177,7 +201,8 @@ explicit source is unaffected: it is not an automatic choice.
 
 `AMB_INSTALLED_BINARY` names the installed binary when it is not at the installer's location, and
 `AMB_GITHUB_API` replaces the API root; the second is for tests only (the code refuses to fetch over
-plain `http` anywhere but loopback).
+plain `http` anywhere but loopback). `AMB_GH` and `AMB_SSH_KEYGEN` replace the `gh` and `ssh-keygen`
+programs, also for tests only.
 
 ⚠️ **There is no implicit source, and in particular not this repo's `target/release` build.** 0.4.19
 had that fallback for one day. `default_source_path` is relative, so it resolved only when the
