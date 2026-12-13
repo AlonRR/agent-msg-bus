@@ -47,6 +47,12 @@ explicitly not part of it and can change in a patch.
   The decision is one function in `src/server.rs`, `unsigned_for_keyed_address`.
 - Dependencies: `ed25519-dalek` 2 and `getrandom` 0.3.
 
+### Security
+
+- Dependencies raised past their advisories (`Cargo.lock` only): `serde_json` 1.0.151 to 1.0.157
+  (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), `url` 2.5.8 to 2.5.9
+  (RUSTSEC-2026-0592), `webpki-roots` 1.0.9 to 1.0.12 (RUSTSEC-2026-0381).
+
 ## [0.4.42] — 2026-12-10
 
 ### Added
