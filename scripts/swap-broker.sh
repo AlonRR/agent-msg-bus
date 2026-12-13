@@ -49,6 +49,8 @@
 #   AMB_KEEP=<n>            after a good swap, keep the newest n of <data>/backup-pre-<x.y.z> and
 #                           <bin>.pre-<x.y.z> (by version) and remove the rest. Nothing else is ever
 #                           removed: not .failed-*, not postswap-*. Default: remove nothing.
+#   AMB_ENFORCE_WINDOW=1    refuse, before anything is stopped, unless scripts/run-window.sh swap says the
+#                           run window is open (its settings are read from the same environment)
 #   AMB_PROC                where /proc is, default /proc (the tests point it at a fake)
 #
 # When the old build does not come back (exit 2), the database as it stands then is first copied to
@@ -266,6 +268,9 @@ for p in "$BIN.pre-$V" "$BIN.failed-$V" "$DATA/backup-pre-$V" "$DATA/postswap-$V
   [ -e "$p" ] && refuse "$p already exists. An earlier swap to $V left it. Check it, then move it aside."
 done
 say "installed: ${OLDV:-unknown}   new: $V   sha256 ok, runs here"
+if [ "${AMB_ENFORCE_WINDOW:-0}" = 1 ]; then
+  win=$("$(dirname "$0")/run-window.sh" swap 2>&1) || refuse "$win"
+fi
 if [ "${AMB_ASSERT_UNCHANGED:-0}" = 1 ]; then
   BEFORE=$(snapshot) || refuse "cannot read the running command line or the unit text (MainPID, $PROC/<pid>/cmdline, systemctl cat), so the swap could not be checked against them"
   say "recorded the running command line and the unit text"

@@ -61,6 +61,34 @@ jobs:
       - name: The binary runs and reports its version
         run: cargo run --locked -- --version
 
+  # The broker update rolls back by swapping the binary alone (docs/broker-auto-update.md), which is
+  # only true while the PREVIOUS release's binary can open a database the current build has written to.
+  # tests/schema_additive.rs guards the SQL; this builds the real previous binary and shows it.
+  downgrade:
+    name: previous release opens this build's database
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the tags
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install --no-self-update
+      - name: Find the previous release
+        run: |
+          # The newest plain vX.Y.Z tag reachable from the parent of this commit. On a release commit
+          # that is the release before it; on a commit after a release it is that release.
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD^)
+          echo "previous release: $prev"
+          echo "PREV_TAG=$prev" >> "$GITHUB_ENV"
+      - name: Build the previous release
+        run: |
+          git worktree add ../previous "$PREV_TAG"
+          cd ../previous && rustup toolchain install --no-self-update && cargo build --locked --target-dir "$RUNNER_TEMP/previous-target"
+      - name: Build this commit
+        run: cargo build --locked
+      - name: Round trip on a database both have written to
+        run: scripts/downgrade-check.sh target/debug/agent-msg-bus "$RUNNER_TEMP/previous-target/debug/agent-msg-bus"
+
 # Deliberately NOT gating on `cargo fmt --check`: the tree is not rustfmt-clean and normalising it
 # would rewrite eight files that have nothing to do with any change being reviewed. Add the gate in
 # the same commit that reformats, not before.

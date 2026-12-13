@@ -524,6 +524,30 @@ check "no stop was issued" lacks "$(cat "$T/systemctl.log")" stop
 unset_extras
 done_host
 
+echo "AMB_ENFORCE_WINDOW=1 refuses a swap that would start outside the run window"
+host_on_001
+export AMB_ENFORCE_WINDOW=1 AMB_WINDOW_NOW="2026-12-13 21:30"
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+swap "$T/incoming/agent-msg-bus"
+nothing_was_touched
+check "says the window is closed" has "$OUT" "WINDOW closed"
+unset AMB_ENFORCE_WINDOW AMB_WINDOW_NOW
+done_host
+host_on_001
+export AMB_ENFORCE_WINDOW=1 AMB_WINDOW_NOW="2026-12-13 12:00"
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+swap "$T/incoming/agent-msg-bus"
+check "inside the window it swaps ($OUT)" is "$RC" 0
+unset AMB_ENFORCE_WINDOW AMB_WINDOW_NOW
+done_host
+host_on_001
+export AMB_WINDOW_NOW="2026-12-13 23:30"
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+swap "$T/incoming/agent-msg-bus"
+check "without AMB_ENFORCE_WINDOW the clock is not looked at ($OUT)" is "$RC" 0
+unset AMB_WINDOW_NOW
+done_host
+
 if [ -n "${AMB_REAL_BIN:-}" ]; then
   echo "the real broker: the script reads its /health, and copies the database it wrote"
   new_host
