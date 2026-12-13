@@ -85,6 +85,10 @@ nothing is restarted.** Processes already running carry on with the old file, un
   installed binary (a `watch`, if one was deliberately started, keeps its build until restarted);
 - the relay picks it up only when the **relay is restarted**.
 
+**The relay now restarts itself** onto a newer installed build, at a quiet moment; see
+[operations.md, "The relay restarts itself"](operations.md). The rest of this paragraph is what
+happens with that switched off, or before it.
+
 That last one is a decision, not a step. Restarting the relay makes every session on the machine
 briefly deaf, and if its supervisor cannot relaunch it they stay deaf — so check that the supervisor
 actually works *before* stopping it. See the relay note at the top of this page.
@@ -124,10 +128,49 @@ Where it looks for a build, in order — explicit beats ambient:
 |---|---|
 | `--from <path>` | one-off, or a script that already knows |
 | `AMB_UPDATE_SOURCE` | per-machine, set by whatever starts the fleet |
-| `update_source` in `~/.agent-msg-bus/config.json` | the normal answer, and the one to reach for |
+| `update_source` in `~/.agent-msg-bus/config.json` | a machine that builds or stages its own binary |
+| the latest GitHub release (below) | **the default**, when none of the above is set and it is not switched off |
 
-**A machine with none of those set never self-updates**, and that is deliberate: guessing a source
-unattended is how a working binary gets replaced by a worse one.
+An explicit source always wins, and when one is set GitHub is not asked at all: someone chose where
+this machine's builds come from. **A machine with no explicit source and automatic updates switched
+off never self-updates.** There is still no implicit *local* source (see the warning below).
+
+### From the latest GitHub release (on by default)
+
+With no explicit source, `self-update` reads the latest release of `update_repo` (config key; default
+`AlonRR/agent-msg-bus`), picks the asset for this platform (`agent-msg-bus-windows-x86_64.exe` or
+`agent-msg-bus-linux-x86_64`) and its `.sha256`, and installs it only if all of these hold:
+
+1. the release is not a draft or a prerelease and its tag is `vX.Y.Z`;
+2. the tag is **newer** than the installed version (never a downgrade);
+3. the download hashes to the `.sha256` asset;
+4. the downloaded binary, run with `--version`, reports exactly the tag;
+5. the minor-version rule above allows it.
+
+It then swaps by the same rename-aside as `update`: nothing running is killed. HTTPS verifies
+certificates against the public roots. 403 and 429 (GitHub's rate limit is 60 requests an hour per
+address without a token) and any other API answer do nothing and exit 0.
+
+**It runs by itself.** The SessionStart hook starts `self-update --auto` as a **detached background
+process** whenever an attempt is due, then carries on: it adds nothing to the hook's 15 s budget
+and cannot fail the hook. `--auto` allows **one attempt per 6 hours per machine**: it keeps
+`auto-update.stamp` (the time of the last attempt, written *before* the attempt, so a failed one still
+counts) in the install folder, and takes `auto-update.lock` there, so two sessions starting together
+cannot both update (a lock older than 15 minutes belongs to a dead process and is taken over).
+
+**Switching it off**, either of:
+
+| | |
+|---|---|
+| `AMB_AUTO_UPDATE=0` (also `false`, `off`, `no`) | per process or machine environment |
+| `"auto_update": false` in `~/.agent-msg-bus/config.json` | read even when the file lacks the keys the rest needs |
+
+Off stops the GitHub source **and** the hook's trigger. A boot task that runs `self-update` against an
+explicit source is unaffected: it is not an automatic choice.
+
+`AMB_INSTALLED_BINARY` names the installed binary when it is not at the installer's location, and
+`AMB_GITHUB_API` replaces the API root; the second is for tests only (the code refuses to fetch over
+plain `http` anywhere but loopback).
 
 ⚠️ **There is no implicit source, and in particular not this repo's `target/release` build.** 0.4.19
 had that fallback for one day. `default_source_path` is relative, so it resolved only when the

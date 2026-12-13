@@ -238,6 +238,48 @@ Then the relay — `agent-msg-bus relay --listen 127.0.0.1:9451` — as a **serv
 > ⚠️ **Never let a session start the relay.** A session-started relay dies with that session and is
 > invisible when it fails.
 
+### Automatic updates
+
+Three things keep a client machine current without anyone touching it. Details and the switches are
+in [usage.md, "Keeping a machine current"](usage.md).
+
+- **The binary** (client, hook and relay are one file): the SessionStart hook starts
+  `self-update --auto` in the background, at most once per 6 hours per machine, which installs the
+  latest GitHub release of `update_repo` if it is newer and verifies (hash, then `--version` equal to
+  the tag). A new **minor** waits until the broker reports it. Off: `AMB_AUTO_UPDATE=0` or
+  `"auto_update": false`.
+- **The relay** restarts itself onto a newer installed build. See below.
+- **The mod** follows the `release` branch when the machine was set up that way:
+  [claude-code-mod/README.md, "Following the latest release"](../claude-code-mod/README.md).
+
+#### The relay restarts itself
+
+Every 10 minutes the relay runs the installed binary with `--version`. When that is **newer** than
+its own build it waits for a quiet moment (30 s with no frame forwarded to any session, or at most
+10 minutes), logs `relay: restarting onto <version> ...` to its own log, and hands over:
+
+- **Linux:** the relay `exec`s the installed binary with its own original arguments: same process id,
+  same supervisor, the listening socket is closed by the exec.
+- **Windows:** the relay closes its listener, starts the installed binary hidden (no console window,
+  its own process group, outside the task's job if the job allows it) with the same arguments and
+  `AMB_RELAY_SUCCESSOR=1`, which makes the child retry the bind for up to a minute. When the child's
+  `/health` reports the new version the old relay exits. If the child is not serving within 20 s the
+  old relay kills it, binds the port again, logs `the successor did not come up`, and never tries
+  that version again.
+
+Sessions' `watch` processes see the socket close and reconnect after their first backoff of one
+second; mail sent meanwhile waits at the broker. **Measured** on Windows (3 runs, a real relay and
+`watch`): the port was unanswered for about 12 ms (10 ms poll resolution) and a message sent the
+moment the new relay answered reached the watch 1.08 s later.
+
+Under the Scheduled Task of section 4 the old relay exiting ends the task's action; the 1-minute
+repetition then starts the shim again, which finds the port served and exits 0. If the task's job
+object takes the successor down with the action (not observed, not tested: the tests do not run under
+Task Scheduler), the same repetition starts the new build within a minute.
+
+Off: `AMB_RELAY_SELF_RESTART=0` or `"relay_self_restart": false` in the config file.
+`AMB_INSTALLED_BINARY` names the binary to restart onto when it is not at the installer's location.
+
 ### SessionStart hook
 
 ```json

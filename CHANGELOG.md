@@ -12,6 +12,10 @@ the binary can lie about which build it is, is a tag that does not match. Releas
 2. Bump `version` in `Cargo.toml` to match that heading.
 3. `cargo test` — the version test is part of it.
 4. Commit, then `git tag -a vX.Y.Z -m "vX.Y.Z"`, then push the branch **and** the tag.
+5. Move the `release` branch to the tag, fast-forward only: on GitHub the release workflow does it; on
+   any other remote, `git push <remote> vX.Y.Z^{commit}:refs/heads/release`. Machines that follow
+   the mod's latest release (claude-code-mod/README.md) read that branch. A change to the mod bumps
+   `version` in `claude-code-mod/.claude-plugin/plugin.json`, or they keep their cached copy.
 
 While the major version is 0, the **minor** bumps for a change every deployed client has to be
 updated for. That is two things, not one: a breaking change to the **wire contract** (the `/sub`,
@@ -24,6 +28,23 @@ explicitly not part of it and can change in a patch.
 
 ### Automatic updates
 
+- **`self-update` reads the latest GitHub release by default.** With no explicit source
+  (`--from`, `AMB_UPDATE_SOURCE`, `update_source`), it downloads the platform asset and its
+  `.sha256`, checks the hash, requires the binary's `--version` to equal the tag, and installs by the
+  rename-aside only if newer; never a draft, a prerelease or a downgrade. 403/429 do nothing.
+  `update_repo` in the config names another repository. New `ring` entry in Cargo.toml (SHA-256),
+  already built as rustls's provider.
+- **The SessionStart hook starts it, detached.** `self-update --auto` runs at most once per 6 hours per
+  machine (`auto-update.stamp` in the install folder) under `auto-update.lock`, with no stdio in
+  common with the hook, so it adds nothing to the hook's deadline and cannot fail it. Off:
+  `AMB_AUTO_UPDATE=0` or `"auto_update": false`, which also stops the GitHub source.
+- **The relay restarts itself onto a newer installed build**, every 10 minutes checked, at a quiet
+  moment (30 s with no frame forwarded, at most 10 minutes). Linux `exec`s in place; Windows starts the
+  successor hidden with `AMB_RELAY_SUCCESSOR=1` (it retries the bind), waits for its `/health`, and
+  exits, or takes the port back if the successor does not come up. Logged to the relay's log. Off:
+  `AMB_RELAY_SELF_RESTART=0` or `"relay_self_restart": false`.
+- **The mod can follow the latest release**: the release workflow moves a `release` branch to each tag
+  (fast-forward only); the mod README has the per-machine steps.
 - **Clients never get ahead of the broker on a minor version.** `self-update`, from any source,
   installs a build whose major.minor is above the installed one only when the broker's `/health`
   reports at least that major.minor.0. A broker that is unreachable or reports no version holds the

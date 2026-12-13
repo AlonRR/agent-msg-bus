@@ -245,6 +245,36 @@ A folder works as the source too (`claude plugin marketplace add <path to a clon
 every session runs whatever the folder holds, uncommitted edits included. To try the mod in one
 session only: `claude --plugin-dir <path to the clone>/claude-code-mod`.
 
+## Following the latest release (auto-update)
+
+A machine set up as above stays on the tag it was installed from. To have Claude Code **follow the
+latest release** instead, the marketplace is added from the **`release` branch**, which the release
+workflow moves (fast-forward only) to each release tag, and the marketplace's auto-update is
+turned on. What Claude Code does, from its plugin documentation: auto-update is **off by default** and
+`marketplace.json` has no field to turn it on; a user turns it on under **Marketplaces** in `/plugin`
+(or an administrator sets `"autoUpdate": true` on the marketplace's `extraKnownMarketplaces` entry in
+managed settings). A plugin's new copy is taken **only when its computed version changes**, and that
+version is the `version` in `plugin.json` (this mod's `0.5.0`), so **every change to the mod must
+bump `version` in `.claude-plugin/plugin.json`**, or machines keep their cached copy. Without
+auto-update, `claude plugin marketplace update agent-msg-bus` then
+`claude plugin update agent-msg-bus-inbox@agent-msg-bus` does it by hand.
+
+Per machine, switching from a tag pin (`#v0.4.43`) to following releases, run by the machine's owner
+(these change `~/.claude`):
+
+```bash
+claude plugin marketplace list                    # note the pin, e.g. agent-msg-bus @v0.4.43
+claude plugin marketplace remove agent-msg-bus    # ALSO uninstalls the mod and clears its stored options
+claude plugin marketplace add git@<git-host>:<owner>/agent-msg-bus.git#release
+claude plugin install agent-msg-bus-inbox@agent-msg-bus
+# re-enter any option that was not the default (binary, mode, wakeKinds, ...), then in a session:
+#   /plugin  ->  Marketplaces  ->  agent-msg-bus  ->  turn on auto-update
+```
+
+The `release` branch exists on GitHub (made by `.github/workflows/release.yml`); on the self-hosted
+Gitea it is moved by hand at each release (`git push origin vX.Y.Z^{commit}:refs/heads/release`,
+CHANGELOG step 5), so a machine whose marketplace is on Gitea follows what was last pushed there.
+
 ## What has been checked
 
 - `claude plugin validate`: passes.

@@ -115,3 +115,20 @@ jobs:
                  --title "$tag" --generate-notes
           gh release upload "$tag" --repo "${{ github.repository }}" --clobber \
             "dist/${{ matrix.artifact }}" "dist/${{ matrix.artifact }}.sha256"
+
+  # The mod follows this branch (claude-code-mod/README.md, "Following the latest release"). Moved only
+  # forward: a build of an older tag, started by hand, cannot pull it back.
+  release-branch:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Move the release branch to this tag (fast-forward only)
+        shell: bash
+        run: |
+          git push origin HEAD:refs/heads/release \
+            || echo "::warning::release branch not moved: this tag is not ahead of it"
