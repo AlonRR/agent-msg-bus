@@ -31,6 +31,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-13
+
 ### Verified self-update (D90 (a))
 
 - **`self-update` from GitHub proves the release before installing it.** The release tag must be an
