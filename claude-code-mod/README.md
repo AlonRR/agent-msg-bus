@@ -4,8 +4,8 @@ A Claude Code mod that shows how much agent-msg-bus mail is waiting for the sess
 count goes to a row above the prompt, and a toast appears when the count rises. Click the row to
 list what is unread; click a header to read that message. Showing costs no model turn.
 
-**A new message of a waking kind wakes the session** (0.3.0 on): `request`, `blocking`, `timer`
-and `job` by default. The mod starts one turn with a pointer to the message, never its body, and
+**A new message of a waking kind wakes the session** (0.3.0 on): `request`, `blocking`, `timer`,
+`job` and (0.5.0) `drained` by default. The mod starts one turn with a pointer to the message, never its body, and
 the session reads and acks it itself. Mail that arrives while the session's own turn is running
 wakes nothing yet (0.3.1 on): when the turn ends the mod reads again and wakes only for what is
 still unread, so mail the turn read and acked does not start another turn.
@@ -99,7 +99,7 @@ stale count is worse than none. When the bodies together are too large for one r
 limit is 4 MiB), the row still gives the count, and the list says to read them with the CLI. Nothing waits on the broker: the session's first
 prompt is never held up, the reads run beside the session, and a `whoami` that cannot finish is
 asked again on the next tick, so a session started off the network finds its inbox once the
-network is back. In `watch` mode that tick comes every 5 minutes.
+network is back. While a watch is held that tick comes every 5 minutes.
 
 Only two things stop it for good, each with one dim transcript line saying why: a binary too old
 for `--json`, and a machine with no bus config.
@@ -124,9 +124,9 @@ Set in `/config`, or under `pluginConfigs` in settings.
 | Option | Default | |
 |---|---|---|
 | `binary` | empty | Path to `agent-msg-bus`. Empty means `%LOCALAPPDATA%\agent-msg-bus\agent-msg-bus.exe` where `LOCALAPPDATA` is set, otherwise `agent-msg-bus` on `PATH`. |
-| `mode` | `poll` | `poll` reads on a timer and holds nothing open. `watch` keeps `agent-msg-bus watch` running for the session and reads when a message arrives; see below. |
-| `intervalSeconds` | `60` | How often `poll` mode reads, 15 at least. `watch` mode also reads every 5 minutes, as a check on the watch. |
-| `wakeKinds` | `request,blocking,timer,job` | The message kinds that wake a cold session, comma-separated. `none` turns waking off, warm sessions too. Each wake is a model turn, so this is a cost lever. |
+| `mode` | `auto` | `auto` holds one `agent-msg-bus watch` for the session when it has its own session address and is a member of its repo mailbox, and polls otherwise. `poll` always reads on a timer and holds nothing open. `watch` always holds a watch; see below. |
+| `intervalSeconds` | `60` | How often the inbox is read when nothing is held open (`poll`, or `auto` without a session address), 15 at least. A held watch also reads every 5 minutes, as a check on the watch. |
+| `wakeKinds` | `request,blocking,timer,job,drained` | The message kinds that wake a cold session, comma-separated. `none` turns waking off, warm sessions too. Each wake is a model turn, so this is a cost lever. |
 | `wakeAllWithinMinutes` | `50` | While the session's last turn ended less than this many minutes ago, unread mail of any kind, `fyi` included, wakes it (at most one `fyi`-only wake per 10 minutes, never for a "Re" subject). `0` turns this off: only `wakeKinds` wake. |
 
 ### The warm-wake log
@@ -152,6 +152,53 @@ reader would have to ask the engine for its name. If no folder can be named, not
 The plugin API has no append, so each line is written by reading the file and writing it back
 whole; the file keeps the last 1000 lines. Two sessions logging in the same moment may lose a
 line. A log that cannot be written is skipped quietly: the wake still happens.
+
+### Session addresses, the held watch and the two mailboxes (0.5.0)
+
+With a broker and relay at 0.5.0 or later, `whoami --json` names a session address
+(`<machine>/<repo>.<8 hex>`) and the repo mailbox the session is a member of (`member_of`). That is
+the gate being open. The mod then holds one watch,
+`agent-msg-bus watch <session address> --member-of <repo address>`, and polls nothing: a message, or
+a cursor move by another session, arrives as a line on the watch. The 5-minute check read and the
+restart after 30 seconds when the watch ends are kept. This replaces about one connection a minute
+per session with one at start, one every 5 minutes and one per reconnect. The held watch is also
+what keeps the session's own unread mail from stranding: the broker moves it into the repo mailbox
+once the session has been gone for the grace period.
+
+**What `mode` means.** `auto` (new, the default) holds the session watch when the gate is open and
+polls every `intervalSeconds` otherwise, exactly as 0.4 did: a pin, a broker or relay below 0.5.0, or
+no session id all leave the gate closed. `auto` never watches the repo address alone. `poll` and
+`watch` keep their 0.4 meaning: `poll` never holds a watch, even with the gate open (it then reads
+the session address, both mailboxes, on the timer; each read counts as activity for the broker's
+drain clock); `watch` always holds one, as a member with the gate open and on the address as
+before (with its fallback name) with it closed. Whether the gate is open is read once the mod finds
+the address, at session start or at the first `whoami` that answers; a broker upgraded under a
+running session is picked up at the next session or reload, so the session never changes address
+mid-run.
+
+**The band** shows one row, the session's own count first and the repo mailbox's after it, labelled
+shared. A row with no mail is not drawn; with the gate closed the row is the 0.4 text.
+
+```
+bus: 2 unread for machine-a/repo.0123abcd
+bus: 3 shared unread in machine-a/repo
+bus: 2 unread for machine-a/repo.0123abcd · 3 shared in machine-a/repo
+```
+
+The list marks each repo-mailbox header `(shared)`. The repo mailbox has one cursor for all its
+members, so when another session acks it the broker sends a `cursor` frame
+(`{"frame":"cursor","mailbox":…,"up_to":…}`) and the shared count drops by the messages it passes,
+with no read. If some shared mail was never listed (more than 20 unread), the count cannot be
+lowered from here and the frame starts a read instead. The shared count is the total less the
+session's own, counted apart, when not everything fits the list.
+
+**Waking.** The session's own mail wakes as before (`wakeKinds`, the warm window, the `fyi` limit).
+Repo-mailbox mail wakes only when its frame carries `"wake": true`, which the broker puts on one
+member's frame per message (the one connected longest); on every other member's band it is shown and
+nothing more. A flag the mod did not see, such as mail that was already waiting at start or the
+frame of a session reloaded since, wakes nothing. `drained`, the notice that this session's mail was
+moved to the repo mailbox while it was away, is a wake kind by default, because another session may
+already have acted on that mail.
 
 ⚠️ **`watch` mode subscribes the session's address.** That is a real change in how the session sits
 on the bus. The session shows as live in `peers`. A second session in the same repo binds its own
@@ -197,6 +244,9 @@ session only: `claude --plugin-dir <path to the clone>/claude-code-mod`.
 ## What has been checked
 
 - `claude plugin validate`: passes.
+- `claude plugin test` (0.5.0): 124 tests, the 107 of 0.4.1 unchanged and 17 added for the held watch, the
+  two counts and the repo-mail wake; 10 of the 17 failed on 0.4.1 first (the 7 that passed describe what
+  stays: polling with a closed gate or a pin, `poll` mode, own-mail waking, the old band text).
 - `claude plugin test` (0.4.0): 87 tests, against a stand-in for the CLI. The 27 added in 0.4.0 cover
   the warm window, the 10-minute limit and its timer, "Re" subjects, once-only wakes across a restart,
   non-interactive runs, the pointer-only text (marker strings in subject, body and sender) and the

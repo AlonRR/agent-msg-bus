@@ -1,7 +1,7 @@
 # Session mailboxes that drain into the repo mailbox: design
 
 Status: increments 1 to 3 are built (the broker's membership and drain, and the client's session
-addresses, unreleased); 4 to 6 are not. Decided: each session gets its own mailbox, and a session's
+addresses, unreleased), and 5 (the mod) is built on a branch; 4 and 6 are not. Decided: each session gets its own mailbox, and a session's
 unread mail moves to its repo's shared mailbox once the session has been gone for a grace period
 (D65 (e), 13 Dec 2026). The choices still open are listed at the end.
 
@@ -351,3 +351,24 @@ Built in the 0.5.0 address-derivation change (`CHANGELOG.md`, Unreleased). The c
   subscribe. The clock moves only on those events, so a session that reads once and is then silent
   drains `--drain-after` after that read.
 - **`ack` defaults `--by` to the caller's session address**, falling back to the address argument.
+
+## Increment 5: what was chosen in the mod
+
+- **`mode` is `auto | poll | watch`, default `auto`.** `auto` holds the session watch when `whoami
+  --json` gives a `member_of` (the gate is open and the session is not pinned), and polls as before
+  when not. `poll` and `watch` mean what they meant. A closed-gate session is never switched to
+  watch mode on the repo address (D65's discussion rejected it).
+- **The gate is read once the address is found.** A broker upgraded under a running session is picked
+  up at the next session or reload; the mod never changes its address mid-run.
+- **One timer, chosen per tick:** 5 minutes while a watch is held, `intervalSeconds` otherwise, so a
+  session whose `whoami` only answers later still ends up with no poll timer.
+- **Band:** `bus: <own> unread for <session address>`, then ` · <n> shared in <repo address>`; with
+  only shared mail, `bus: <n> shared unread in <repo address>`. A header from the repo mailbox is
+  marked `(shared)`.
+- **Shared count:** counted from the listing when all of it was listed; else the total less the
+  session's own mailbox, counted by `read --no-repo --limit 0`. A `cursor` frame removes the listed
+  shared mail it passes, or starts a read when some was not listed.
+- **Waking:** the mod remembers the ids of repo-mailbox frames that carried `wake: true`, in memory
+  only, and wakes for repo mail only if its id is there. A reload forgets them; that errs towards not
+  waking. `drained` is in the default `wakeKinds`.
+

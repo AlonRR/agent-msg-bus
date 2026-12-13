@@ -113,7 +113,9 @@ function world(on: On, stored: Record<string, unknown> = {}, env: Record<string,
     if (e.argv[1] === 'read') {
       if (w.readFails) return answer(1, '', 'agent-msg-bus: cannot reach the broker\n')
       const limit = Number(e.argv[e.argv.indexOf('--limit') + 1])
-      const out = JSON.stringify({ addr: e.argv[2], total: w.waiting.length, messages: w.waiting.slice(0, limit) })
+      // `--no-repo` (only a member asks) reads the session's own mailbox alone.
+      const pool = e.argv.includes('--no-repo') ? w.waiting.filter(m => (m as { mailbox?: string }).mailbox !== 'machine-a/repo') : w.waiting
+      const out = JSON.stringify({ addr: e.argv[2], total: pool.length, messages: pool.slice(0, limit) })
       if (w.readTruncated && limit > 0) return answer(0, out.slice(0, out.length - 20), '', true)
       return answer(0, out)
     }
@@ -1493,5 +1495,232 @@ describe('delivery receipts', () => {
     await start($, w)
     expect(await bandHead($)).toBe(undefined)
     expect(w.toasts).toEqual([])
+  })
+})
+
+
+// Increment 5 of docs/session-mailboxes.md: with the gate open (whoami names a session address and
+// the repo mailbox it is a member of) the mod holds one `watch` and polls nothing.
+describe('session address: one held watch, two mailboxes', () => {
+  const REPO = 'machine-a/repo'
+  const SESSION = 'machine-a/repo.0123abcd'
+  const OPEN = { ...ME, address: SESSION, inbox: SESSION, fallback: null, repo_address: REPO, session_address: SESSION, member_of: REPO }
+  const BIN = 'C:\\L\\agent-msg-bus\\agent-msg-bus.exe'
+
+  /** A message in the repo mailbox, as `read <session address> --json` marks it. */
+  const shared = (n: number, extra: Partial<Header> = {}) => ({ ...header(n, extra), mailbox: REPO }) as Header
+  /** One in the session's own. */
+  const own = (n: number, extra: Partial<Header> = {}) => ({ ...header(n, extra), mailbox: SESSION }) as Header
+
+  type Spawned = { argv: string[] }
+
+  /** A watch that prints each script's pieces a second after it starts, then stays up for an hour. */
+  function holding(on: On, w: World, pieces: string[] = []): Spawned[] {
+    const spawned: Spawned[] = []
+    on('process.spawn', async function* ($, e) {
+      spawned.push({ argv: [...e.argv] })
+      await w.clock.sleep(1_000)
+      for (const text of pieces) yield { stream: 'stdout' as const, text }
+      await w.clock.sleep(3_600_000)
+      return { value: { code: 0, signal: null } }
+    })
+    return spawned
+  }
+
+  const frame = (n: number, mailbox: string, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ id: header(n).id, from: 'machine-a/peer', to: mailbox, kind: 'fyi', subject: `subject ${n}`, mailbox, ...extra }) + '\n'
+  const cursor = (mailbox: string, upTo: string) => JSON.stringify({ frame: 'cursor', mailbox, up_to: upTo }) + '\n'
+
+  test('an open gate holds exactly one session watch, a member of the repo mailbox, and runs no poll timer', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    const spawned = holding(on, w)
+    await start($, w)
+    await w.clock.advance(0)
+    expect(spawned.map(s => s.argv)).toEqual([[BIN, 'watch', SESSION, '--member-of', REPO]])
+    expect(reads(w)).toBe(1)
+    // Four minutes: a poll every 60 s would have read four more times.
+    await w.clock.advance(4 * 60_000)
+    expect(reads(w)).toBe(1)
+    expect(spawned.length).toBe(1)
+    // The 5-minute check read is kept.
+    await w.clock.advance(60_000)
+    expect(reads(w)).toBe(2)
+    expect(spawned.length).toBe(1)
+  })
+
+  test('a closed gate (no member_of) polls as today and starts no watch', async ($, on) => {
+    const w = world(on)
+    const spawned = holding(on, w)
+    await start($, w)
+    await w.clock.advance(3 * 60_000)
+    expect(spawned).toEqual([])
+    expect(reads(w)).toBe(4)
+  })
+
+  test('mode poll keeps polling with the gate open', { options: { mode: 'poll' } }, async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    const spawned = holding(on, w)
+    await start($, w)
+    await w.clock.advance(2 * 60_000)
+    expect(spawned).toEqual([])
+    expect(reads(w)).toBe(3)
+  })
+
+  test('mode watch with the gate closed is the watch of today: the address and its fallback', { options: { mode: 'watch' } }, async ($, on) => {
+    const w = world(on)
+    const spawned = holding(on, w)
+    await start($, w)
+    await w.clock.advance(0)
+    expect(spawned[0]?.argv).toEqual([BIN, 'watch', 'machine-a/repo', '--fallback', 'machine-a/repo.0123abcd'])
+  })
+
+  test('a pinned session is not a member: it polls', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify({ ...OPEN, pinned: true, member_of: null })
+    const spawned = holding(on, w)
+    await start($, w)
+    await w.clock.advance(60_000)
+    expect(spawned).toEqual([])
+    expect(reads(w)).toBe(2)
+  })
+
+  test('a cursor frame lowers the shared count and reads nothing', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    w.waiting = [own(1), shared(2), shared(3)]
+    holding(on, w, [cursor(REPO, header(3).id)])
+    await start($, w)
+    expect(await bandHead($)).toContain('2 shared')
+    await w.clock.advance(1_000)
+    expect(reads(w)).toBe(1)
+    expect(whoamis(w)).toBe(1)
+    const head = await bandHead($)
+    expect(head).toContain('bus: 1 unread for machine-a/repo.0123abcd')
+    expect(head).not.toContain('shared')
+  })
+
+  test('a cursor frame that passes only some shared mail leaves the rest', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    w.waiting = [shared(1), shared(2), shared(3)]
+    holding(on, w, [cursor(REPO, header(2).id)])
+    await start($, w)
+    await w.clock.advance(1_000)
+    expect(reads(w)).toBe(1)
+    expect(await bandHead($)).toContain('1 shared')
+  })
+
+  test('a cursor frame for another mailbox changes nothing', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    w.waiting = [shared(1)]
+    holding(on, w, [cursor('machine-a/elsewhere', header(1).id)])
+    await start($, w)
+    await w.clock.advance(1_000)
+    expect(await bandHead($)).toContain('1 shared')
+  })
+
+  test('repo mail whose frame carries wake: true wakes the session', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    holding(on, w, [frame(1, REPO, { kind: 'request', wake: true })])
+    await start($, w)
+    expect(w.prompts).toEqual([])
+    w.waiting = [shared(1, { kind: 'request' })]
+    await w.clock.advance(1_000)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('1 unread on machine-a/repo.0123abcd (1 request)')
+  })
+
+  test('repo mail without wake: shown on the band, never a wake, not even on the check read', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    holding(on, w, [frame(1, REPO, { kind: 'request' })])
+    await start($, w)
+    w.waiting = [shared(1, { kind: 'request' })]
+    await w.clock.advance(1_000)
+    expect(await bandHead($)).toContain('1 shared')
+    await w.clock.advance(5 * 60_000)
+    expect(w.prompts).toEqual([])
+  })
+
+  test('repo mail already waiting at the start wakes nobody: no frame said wake', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    holding(on, w)
+    w.waiting = [shared(1, { kind: 'request' })]
+    await start($, w)
+    expect(w.prompts).toEqual([])
+    expect(await bandHead($)).toContain('1 shared')
+  })
+
+  test("the session's own mail wakes as before: a request does, an fyi does not", async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    holding(on, w)
+    w.waiting = [own(1), own(2, { kind: 'request' })]
+    await start($, w)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('1 unread on machine-a/repo.0123abcd (1 request)')
+    expect(w.prompts[0]).toContain(header(2).id)
+  })
+
+  test('a drained notice wakes by default, with the gate open or closed', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    holding(on, w)
+    w.waiting = [own(1, { kind: 'drained', from: 'broker/drain' })]
+    await start($, w)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('(1 drained)')
+  })
+
+  test('a drained notice wakes a closed-gate session too', async ($, on) => {
+    const w = world(on)
+    w.waiting = [header(1, { kind: 'drained', from: 'broker/drain' })]
+    await start($, w)
+    expect(w.prompts.length).toBe(1)
+  })
+
+  test('the band text: nothing, own only, shared only, both', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    holding(on, w)
+    await start($, w)
+    expect(await bandHead($)).toBe(undefined)
+
+    w.waiting = [own(1), own(2)]
+    await w.clock.advance(5 * 60_000)
+    expect(await bandHead($)).toBe('bus: 2 unread for machine-a/repo.0123abcd · show')
+
+    w.waiting = [shared(3), shared(4), shared(5)]
+    await w.clock.advance(5 * 60_000)
+    expect(await bandHead($)).toBe('bus: 3 shared unread in machine-a/repo · show')
+
+    w.waiting = [own(1), own(2), shared(3), shared(4), shared(5)]
+    await w.clock.advance(5 * 60_000)
+    expect(await bandHead($)).toBe('bus: 2 unread for machine-a/repo.0123abcd · 3 shared in machine-a/repo · show')
+  })
+
+
+  test('more waiting than listed: the shared count is the total less the session\'s own, counted apart', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    holding(on, w)
+    // 22 own and 5 shared: the list holds the oldest 20, all of them the session's own.
+    const ownMail = Array.from({ length: 22 }, (_, i) => own(i))
+    w.waiting = [...ownMail, ...Array.from({ length: 5 }, (_, i) => shared(30 + i))]
+    await start($, w)
+    expect(w.runs.some(r => r.includes('--no-repo'))).toBe(true)
+    expect(await bandHead($)).toBe('bus: 22 unread for machine-a/repo.0123abcd · 5 shared in machine-a/repo · show')
+  })
+
+  test('a closed gate keeps the band text of today', async ($, on) => {
+    const w = world(on)
+    w.waiting = [header(1), header(2)]
+    await start($, w)
+    expect(await bandHead($)).toBe('bus: 2 unread for machine-a/repo · show')
   })
 })

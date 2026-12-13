@@ -27,6 +27,11 @@
 //   in it is not a `wakeKinds` one) appends one JSON line to `warm-wakes.jsonl`, so the rule can be
 //   judged by what it cost.
 //
+// - With a session address (`whoami --json` names a `member_of`), the mod holds one `watch` as a member
+//   of the repo mailbox and polls nothing; the band counts the session's own mail and the repo's
+//   shared mail apart. Repo mail wakes only when its frame carried `wake: true`. Without one, it polls.
+//   See README.md, "Session addresses, the held watch and the two mailboxes".
+//
 // Three things it never does, by design:
 // - It never acks. Acking is the session's deliberate step.
 // - It never shows a body unasked: only the one the person clicked open, and only in the band.
@@ -40,16 +45,16 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Header, Listed, Opened } from '../types'
 
 /** A message as `read --unread --json` gives it. `ts` and `body` are optional: older builds may lack them. */
-type Wire = { id: string; ts?: unknown; from: string; kind: string; subject: string; body?: unknown }
+type Wire = { id: string; ts?: unknown; from: string; kind: string; subject: string; body?: unknown; mailbox?: unknown }
 type Inbox = { addr: string; total: number; messages: Wire[] }
-type Me = { address: string; inbox: string; pinned: boolean; fallback: string | null }
+type Me = { address: string; inbox: string; pinned: boolean; fallback: string | null; member_of?: string | null }
 type Ran = { ok: boolean; code: number | undefined; stdout: string; truncated: boolean; why: string }
 
 /** What one load of the module knows. A reload starts it over, and `session.start` fires again. */
 type State = {
   bin: string
   session: string
-  mode: 'poll' | 'watch'
+  mode: 'auto' | 'poll' | 'watch'
   me: Me | undefined
   /** No inbox will ever be found by this load: a binary too old for --json, or no bus config. */
   gaveUp: boolean
@@ -74,10 +79,12 @@ type State = {
   warmMs: number
   /** A timer is set for the end of the 10 minutes an fyi is waiting out. */
   fyiTimer: boolean
+  /** The ids of repo-mailbox mail whose frame said `wake: true`: the only repo mail that may wake this session. */
+  repoWake: Set<string>
 }
 
 // Change a tag when that value's fields change: it declines what an earlier version stored.
-const inboxAtom = atom({ plugin: 'agent-msg-bus-inbox', key: 'inbox' } as const, null, { shape: 'inbox-1' })
+const inboxAtom = atom({ plugin: 'agent-msg-bus-inbox', key: 'inbox' } as const, null, { shape: 'inbox-2' })
 const expandedAtom = atom({ plugin: 'agent-msg-bus-inbox', key: 'isExpanded' } as const, false, { shape: 'expanded-1' })
 const openedAtom = atom({ plugin: 'agent-msg-bus-inbox', key: 'opened' } as const, null, { shape: 'opened-1' })
 
@@ -91,7 +98,7 @@ const SUBJECT_MAX = 100
 export const BODY_MAX = 20_000
 /** How far a wake looks when more is waiting than the band lists, so new mail behind old is seen. */
 const WAKE_SCAN = 200
-const DEFAULT_WAKE_KINDS = 'request,blocking,timer,job'
+const DEFAULT_WAKE_KINDS = 'request,blocking,timer,job,drained'
 const DEFAULT_WARM_MINUTES = 50
 /** The least time between two wakes that are for fyi alone. */
 const FYI_GAP_MS = 10 * 60_000
@@ -137,6 +144,21 @@ export function wakeKindsOf(option: unknown): Set<string> {
   const raw = typeof option === 'string' ? option : DEFAULT_WAKE_KINDS
   const kinds = raw.split(',').map(k => k.trim().toLowerCase()).filter(k => k !== '')
   return new Set(kinds.includes('none') ? [] : kinds)
+}
+
+/** The `mode` option: `auto` (hold a watch when the session is a member of its repo mailbox, else poll), `poll`, or `watch`. Anything else is `auto`. */
+export function modeOf(option: unknown): 'auto' | 'poll' | 'watch' {
+  return option === 'poll' || option === 'watch' ? option : 'auto'
+}
+
+/** The repo mailbox this session is a member of (the gate is open), or undefined: a pin, or a broker or relay below the gate, says none. */
+function repoOf(me: Me | undefined): string | undefined {
+  return me !== undefined && !me.pinned && typeof me.member_of === 'string' && me.member_of !== '' ? me.member_of : undefined
+}
+
+/** Whether this load holds a `watch` for the session: always in `watch`, never in `poll`, and in `auto` when the gate is open. */
+function holdsWatch(s: State): boolean {
+  return s.me !== undefined && (s.mode === 'watch' || (s.mode === 'auto' && repoOf(s.me) !== undefined))
 }
 
 /**
@@ -379,17 +401,47 @@ async function readOnce($: EngineInterface, s: State): Promise<void> {
   $.ui.status(undefined)
   const shown = withoutReceipts(inbox)
   const messages = listed ? shown.messages : []
+  const repo = repoOf(s.me)
   s.bodies = new Map(messages.map(m => [m.id, text(m.body)]))
-  const headers: Header[] = messages.map(m => ({ id: m.id, ts: text(m.ts), from: m.from, kind: m.kind, subject: m.subject }))
+  const headers: Header[] = messages.map(m => ({
+    id: m.id,
+    ts: text(m.ts),
+    from: m.from,
+    kind: m.kind,
+    subject: m.subject,
+    ...(repo !== undefined && m.mailbox === repo ? { shared: true } : {}),
+  }))
   const listing: Listed = { addr: shown.addr, total: shown.total, listed, messages: headers }
+  if (repo !== undefined) {
+    listing.repo = repo
+    listing.sharedTotal = await sharedCount($, s, shown, messages, repo)
+  }
   if (shown.total > (s.last ?? 0)) $.ui.toast(toastText({ ...shown, messages }))
   s.last = shown.total
+  // A wake flag is kept only while its message waits, so the set stays the size of the backlog.
+  if (listed && shown.total <= messages.length) {
+    const waiting = new Set(messages.map(m => m.id))
+    for (const id of s.repoWake) if (!waiting.has(id)) s.repoWake.delete(id)
+  }
   await quietly(update($, inboxAtom, () => listing))
   // An acked message closes; an empty inbox folds the list, so new mail arrives as one row.
   const ids = new Set(headers.map(one => one.id))
   await quietly(update($, openedAtom, cur => (cur !== null && ids.has(cur.id) ? cur : null)))
   if (shown.total === 0) await quietly(update($, expandedAtom, () => false))
   await wakeOnce($, s, shown, listed)
+}
+
+/**
+ * How many of the unread are in the repo mailbox. When everything waiting was listed, count them. When
+ * not, the session's own mailbox is counted alone (`--no-repo`, no bodies) and the rest is the repo's;
+ * if that read fails, what was listed is the least there is.
+ */
+async function sharedCount($: EngineInterface, s: State, shown: Inbox, listed: Wire[], repo: string): Promise<number> {
+  const inList = listed.filter(m => m.mailbox === repo).length
+  if (shown.total <= listed.length || s.me === undefined) return Math.min(inList, shown.total)
+  const r = await run($, s, ['read', s.me.inbox, '--no-repo', '--unread', '--json', '--limit', '0'])
+  const own = r.ok ? parse(r.stdout) : undefined
+  return isInbox(own) ? Math.max(0, shown.total - own.total) : inList
 }
 
 const stamp = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
@@ -466,6 +518,12 @@ async function wokenIds($: EngineInterface, key: string): Promise<string[]> {
     // Falls through to empty.
   }
   return []
+}
+
+/** Mail of the session's own wakes by the rules below; repo-mailbox mail only when its frame said `wake: true`. */
+function mayWake(s: State, m: Wire): boolean {
+  const repo = repoOf(s.me)
+  return repo === undefined || m.mailbox !== repo || s.repoWake.has(m.id)
 }
 
 const isFyi = (m: Wire): boolean => m.kind.toLowerCase() === 'fyi'
@@ -552,17 +610,17 @@ async function wakeOnce($: EngineInterface, s: State, inbox: Inbox, listed: bool
     return
   }
   if (inbox.total <= inbox.messages.length) {
-    await wake($, s, inbox.addr, inbox.messages, true)
+    await wake($, s, inbox.addr, inbox.messages.filter(m => mayWake(s, m)), true)
     return
   }
   const r = await run($, s, ['read', s.me.inbox, '--unread', '--json', '--limit', String(WAKE_SCAN)])
   const more = r.ok && !r.truncated ? parse(r.stdout) : undefined
   if (!isInbox(more)) {
-    await wake($, s, inbox.addr, inbox.messages, false)
+    await wake($, s, inbox.addr, inbox.messages.filter(m => mayWake(s, m)), false)
     return
   }
   const rest = withoutReceipts(more)
-  await wake($, s, inbox.addr, rest.messages, rest.total <= rest.messages.length)
+  await wake($, s, inbox.addr, rest.messages.filter(m => mayWake(s, m)), rest.total <= rest.messages.length)
 }
 
 /** One read at a time. A request during a read runs one more read after it, not one each. */
@@ -603,7 +661,51 @@ function onWatchLine($: EngineInterface, s: State, line: string): void {
     onWatchState($, s, state)
     return
   }
+  if (frame.frame === 'cursor') {
+    onCursor($, s, frame)
+    return
+  }
+  // The broker marks one member per repo message with `wake: true`; remembered before the read that may wake for it.
+  const repo = repoOf(s.me)
+  if (repo !== undefined && frame.wake === true && frame.mailbox === repo && typeof frame.id === 'string') {
+    s.repoWake.add(frame.id)
+  }
   void refresh($, s)
+}
+
+/**
+ * Another session acked the repo mailbox up to `up_to`: the shared count drops with no read, by taking
+ * those messages off the listing. When some of the shared mail was never listed, the count cannot be
+ * lowered from here, so the frame is a reason to read.
+ */
+function onCursor($: EngineInterface, s: State, frame: Record<string, unknown>): void {
+  const repo = repoOf(s.me)
+  if (repo === undefined || frame.mailbox !== repo || typeof frame.up_to !== 'string') return
+  const upTo = frame.up_to
+  void quietly(
+    (async () => {
+      const cur = await read($, inboxAtom)
+      if (cur === null || cur.repo !== repo) return
+      const sharedListed = cur.messages.filter(m => m.shared === true)
+      if (!cur.listed || cur.sharedTotal !== sharedListed.length) {
+        void refresh($, s)
+        return
+      }
+      const gone = sharedListed.filter(m => m.id <= upTo)
+      if (gone.length === 0) return
+      const ids = new Set(gone.map(m => m.id))
+      const total = Math.max(0, cur.total - gone.length)
+      s.last = total
+      await update($, inboxAtom, () => ({
+        ...cur,
+        total,
+        sharedTotal: cur.sharedTotal === undefined ? undefined : cur.sharedTotal - gone.length,
+        messages: cur.messages.filter(m => !ids.has(m.id)),
+      }))
+      await update($, openedAtom, o => (o !== null && ids.has(o.id) ? null : o))
+      if (total === 0) await update($, expandedAtom, () => false)
+    })(),
+  )
 }
 
 /** Hands each whole line in `buf` to onWatchLine and returns what is left: the start of a line not yet finished. */
@@ -618,6 +720,9 @@ function takeWatchLines($: EngineInterface, s: State, buf: string): string {
 
 /** The arguments of `watch` for this inbox: the fallback name only when the address is not pinned. */
 function watchArgs(me: Me): string[] {
+  const repo = repoOf(me)
+  // A member holds its session address and joins the repo mailbox over the same socket; it has no fallback name.
+  if (repo !== undefined) return ['watch', me.address, '--member-of', repo]
   const args = ['watch', me.address]
   if (me.fallback !== null && !me.pinned) {
     args.push('--fallback', me.fallback)
@@ -655,7 +760,7 @@ function startWatch($: EngineInterface, s: State): void {
 async function tick($: EngineInterface, s: State): Promise<void> {
   if (s.gaveUp) return
   if (s.me === undefined && !(await identify($, s))) return
-  if (s.mode === 'watch' && !s.watching) startWatch($, s)
+  if (holdsWatch(s) && !s.watching) startWatch($, s)
   await refresh($, s)
 }
 
@@ -669,8 +774,15 @@ async function begin($: EngineInterface, s: State, binary: unknown, intervalMs: 
   await tick($, s)
   if (s.gaveUp) return
   // The same tick retries `whoami` until it answers, so a session started off the network finds
-  // its inbox once the network is back. Watch mode reads on its own; its tick is a check.
-  $.clock.every(s.mode === 'watch' ? WATCH_CHECK_MS : intervalMs, () => void tick($, s))
+  // its inbox once the network is back. A held watch reads on its own; its tick is a check, every 5
+  // minutes. Whether a watch is held is known once `whoami` has answered, so each tick sets the next.
+  const arm = (): void => {
+    $.clock.after(holdsWatch(s) ? WATCH_CHECK_MS : intervalMs, () => {
+      arm()
+      void tick($, s)
+    })
+  }
+  arm()
 }
 
 /** After a shell command that ran the bus CLI, read again: an `ack` should clear the count now. */
@@ -723,10 +835,29 @@ function openOrClose($: EngineInterface, s: State, id: string): void {
   }))
 }
 
+/**
+ * The band's one row of counts. A session that reads only its own address (the gate is closed, or a
+ * pin) gets `bus: N unread for ADDR`, as before. A member of a repo mailbox shows its own count, and
+ * the repo mailbox's after it, labelled shared, each only when there is any:
+ *   bus: 2 unread for machine-a/repo.0123abcd
+ *   bus: 3 shared unread in machine-a/repo
+ *   bus: 2 unread for machine-a/repo.0123abcd · 3 shared in machine-a/repo
+ */
+export function bandText(inbox: Listed): string {
+  if (inbox.repo === undefined) return `bus: ${inbox.total} unread for ${clip(inbox.addr)}`
+  const shared = Math.min(inbox.total, inbox.sharedTotal ?? 0)
+  const own = inbox.total - shared
+  const repo = clip(inbox.repo)
+  if (shared === 0) return `bus: ${own} unread for ${clip(inbox.addr)}`
+  if (own === 0) return `bus: ${shared} shared unread in ${repo}`
+  return `bus: ${own} unread for ${clip(inbox.addr)} · ${shared} shared in ${repo}`
+}
+
 function headerLabel(msg: Header, now: number): string {
   const kind = msg.kind && msg.kind !== 'fyi' ? `[${clip(msg.kind)}] ` : ''
   const when = age(msg.ts, now)
-  return `${when ? `${when.padStart(3)}  ` : ''}${clip(msg.from)}  ${kind}${clip(msg.subject)}`
+  const shared = msg.shared === true ? '(shared) ' : ''
+  return `${when ? `${when.padStart(3)}  ` : ''}${shared}${clip(msg.from)}  ${kind}${clip(msg.subject)}`
 }
 
 export const register: Register = (on, options) => {
@@ -735,7 +866,7 @@ export const register: Register = (on, options) => {
   const s: State = {
     bin: 'agent-msg-bus',
     session: '',
-    mode: options.mode === 'watch' ? 'watch' : 'poll',
+    mode: modeOf(options.mode),
     me: undefined,
     gaveUp: false,
     watching: false,
@@ -751,6 +882,7 @@ export const register: Register = (on, options) => {
     held: false,
     warmMs: warmWindowMs(options.wakeAllWithinMinutes),
     fyiTimer: false,
+    repoWake: new Set(),
   }
 
   // Started, not awaited: a `whoami` that waits on an unreachable broker must not hold up the
@@ -800,7 +932,7 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         <Button key="toggle" plain onPress={() => update($, expandedAtom, v => !v)}>
-          bus: {String(inbox.total)} unread for {clip(inbox.addr)} <Text dimColor>{isExpanded ? '· hide' : '· show'}</Text>
+          {bandText(inbox)} <Text dimColor>{isExpanded ? '· hide' : '· show'}</Text>
         </Button>
         {/* Never name a variable `h` in this file: JSX compiles to calls of the global `h`. */}
         {isExpanded &&

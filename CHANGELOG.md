@@ -22,6 +22,19 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Inbox mod 0.5.0 (increment 5 of `docs/session-mailboxes.md`)
+
+- **The default mode holds one watch.** New `mode` value `auto`, now the default: with the gate open
+  (`whoami --json` has a session address and `member_of`) the mod runs
+  `agent-msg-bus watch <session address> --member-of <repo address>` and starts no poll timer; with it
+  closed (a pin, a broker or relay below 0.5.0) it polls every `intervalSeconds` as before. `poll` and
+  `watch` keep their meanings. The 5-minute check read and the 30 s restart are kept.
+- **The band shows both mailboxes** in one row, the repo's labelled shared, and a `cursor` frame lowers
+  the shared count without a read. Closed gate: the old text.
+- **Waking.** Repo-mailbox mail wakes only when its frame carries `wake: true` (D69 (c)); own mail wakes
+  as before. `drained` joins the default `wakeKinds` (D72 (a)).
+- Mod version 0.4.1 to 0.5.0; the stored band value's shape tag moves to `inbox-2`. Mod tests 107 to 124.
+
 ### Address derivation (the 0.5.0 change)
 
 This is the change that makes the next release **0.5.0**: a session's address is derived differently.
