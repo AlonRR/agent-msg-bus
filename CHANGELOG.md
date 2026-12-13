@@ -26,6 +26,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-13
+
 ### Automatic updates
 
 - **`self-update` reads the latest GitHub release by default.** With no explicit source
