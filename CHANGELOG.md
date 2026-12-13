@@ -33,7 +33,7 @@ explicitly not part of it and can change in a patch.
   the shared count without a read. Closed gate: the old text.
 - **Waking.** Repo-mailbox mail wakes only when its frame carries `wake: true` (D69 (c)); own mail wakes
   as before. `drained` joins the default `wakeKinds` (D72 (a)).
-- Mod version 0.4.1 to 0.5.0; the stored band value's shape tag moves to `inbox-2`. Mod tests 107 to 124.
+- Mod version 0.4.1 to 0.5.0; the stored band value's shape tag moves to `inbox-2`. Mod tests 107 to 127.
 
 ### Address derivation (the 0.5.0 change)
 
