@@ -195,7 +195,7 @@ may already have seen its mail and acted on it.
 - **The band shows both mailboxes**: the session's own count, and the repo's count labelled as
   shared. A `cursor` frame updates the shared count when another session acks.
 - **Waking**: own mail wakes as today (`wakeKinds`, the warm/cold rule in `register.tsx`). For
-  repo mail, the broker marks one live member to wake (D69 (c)); a `drained` notice, see D72.
+  repo mail, the broker marks one live member to wake (D69 (c)); a `drained` notice wakes the returning session (D72 (a)).
 - **`identify`** (read: `register.tsx:identify`, via `whoami --json`) returns both addresses.
   `whoami --json` gains `repo_address` (inferred shape; `tests/json_output.rs` pins the JSON and
   must be extended first).
@@ -300,4 +300,5 @@ Decided by Alon on 13 Dec 2026, with the D65 (e) choice of this design.
   workstation's clients, mod and relay, then the drain on, then the laptop and the containers.
   Each step can be rolled back alone.
 
-Still open: whether the `drained` notice wakes the returning session (D72).
+- **D72 (a): the `drained` notice wakes the returning session**: the mod treats kind `drained` as a
+  wake kind by default, because another session may already have acted on that mail.
