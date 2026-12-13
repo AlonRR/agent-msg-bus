@@ -221,6 +221,25 @@ mod tests {
         s
     }
 
+    /// RFC 8032 section 7.1, test 1: Ed25519 is deterministic, so the same seed must give the
+    /// same public key and signature in every build. A dependency upgrade that changed either
+    /// would split clients and brokers on different builds.
+    #[test]
+    fn the_rfc_8032_vector_and_our_own_signature_stay_byte_for_byte() {
+        let seed: [u8; 32] =
+            from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
+        let key = SigningKey::from_bytes(&seed);
+        assert_eq!(public_hex(&key), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        assert_eq!(
+            to_hex(&key.sign(b"").to_bytes()),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        // Our wire signature over the canonical encoding, recorded from the ed25519-dalek 2.2 build.
+        assert_eq!(sign(&key, &fields(), 1_797_000_000),
+            "73a0047422cb8c4b1de5ab2dbe4cd10a341029b3dac254c2d876e96e9e02cdd5293c6c67f106a1607eb958d6cc7990af1b4d2f138e03a6fa7e09dc4808f33906"
+        );
+    }
+
     #[test]
     fn the_encoding_is_the_domain_then_each_field_length_prefixed() {
         let f = Fields { route: "send", from: "a", to: "bc", receipt: true, ..Default::default() };
