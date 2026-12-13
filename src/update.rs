@@ -39,6 +39,72 @@ pub fn version_of(exe: &Path) -> Option<String> {
     text.split_whitespace().last().map(|s| s.to_string())
 }
 
+/// Start `cmd` so that it outlives the caller and the caller never waits for it.
+///
+/// No stdio is inherited (a child holding the hook's stdout pipe would hold the hook open until it
+/// finished), it gets its own process group, and on Windows no console window. Windows is asked to
+/// break the child out of the caller's job object first, so a job that is closed when the hook's
+/// process tree ends does not take the child with it; a job that forbids breakaway refuses that, and
+/// the spawn is repeated without it.
+pub fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<std::process::Child> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Windows hands a child EVERY inheritable handle of its parent, whatever the child's stdio
+        // is set to, and the hook's own stdin/stdout/stderr are inheritable pipes. A child that
+        // holds the hook's stdout makes whoever reads it to the end wait for the child (measured:
+        // the hook took as long as the update). So they are made non-inheritable first. The caller
+        // does not hand them to anything else, and its own use of them is not affected.
+        unsafe_win::make_std_handles_private();
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let base = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+        cmd.creation_flags(base | CREATE_BREAKAWAY_FROM_JOB);
+        if let Ok(child) = cmd.spawn() {
+            return Ok(child);
+        }
+        cmd.creation_flags(base);
+        cmd.spawn()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        cmd.spawn()
+    }
+}
+
+#[cfg(windows)]
+mod unsafe_win {
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+
+    /// Clear the inherit flag on this process's standard handles. Errors are ignored: a handle that
+    /// is not valid (no console) has nothing to leak.
+    pub fn make_std_handles_private() {
+        let handles = [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ];
+        for h in handles {
+            if !h.is_null() {
+                // SAFETY: a plain kernel32 call on handles this process owns; it reads no memory
+                // of ours and a bad handle just returns 0.
+                unsafe { SetHandleInformation(h as *mut _, HANDLE_FLAG_INHERIT, 0) };
+            }
+        }
+    }
+}
+
 /// Where this platform's installer puts the binary.
 pub fn default_install_path() -> PathBuf {
     if cfg!(windows) {

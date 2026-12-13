@@ -19,6 +19,7 @@ dependencies = [
  "getrandom 0.3.4",
  "rcgen",
  "regex-lite",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pki-types",

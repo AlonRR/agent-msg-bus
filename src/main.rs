@@ -386,8 +386,12 @@ enum Cmd {
     /// build. Nothing is killed or restarted, exactly as `update`.
     ///
     /// The source is the first of: `--from`, `AMB_UPDATE_SOURCE`, `update_source` in the config
-    /// file, then this repo's `target/release` build if there is one. A machine with none of those
-    /// never self-updates, which is the safe default for one nobody has told where builds come from.
+    /// file, and otherwise the latest GitHub release of `update_repo` (default
+    /// `AlonRR/agent-msg-bus`): the asset for this platform and its `.sha256` are downloaded, the
+    /// hash is checked, the binary must report the release tag as its version, and it is installed
+    /// only if newer. That last source is ON by default; `AMB_AUTO_UPDATE=0` or
+    /// `"auto_update": false` in the config file turns it off, and then a machine with no explicit
+    /// source never self-updates. This repo's `target/release` build is never an implicit source.
     SelfUpdate {
         /// Binary to install from, overriding every other source.
         #[arg(long)]
@@ -398,6 +402,11 @@ enum Cmd {
         /// Say what would happen, change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// What the SessionStart hook runs in the background: at most one attempt per 6 hours per
+        /// machine (a stamp in the install folder), and a lock so two sessions starting together
+        /// do not both update.
+        #[arg(long)]
+        auto: bool,
     },
     /// Subscribe and print each message as a line, reconnecting forever.
     ///
@@ -766,8 +775,8 @@ fn main() {
         Cmd::Update { ref from, ref to, dry_run, force } => {
             update(from.as_deref(), to.as_deref(), dry_run, force)
         }
-        Cmd::SelfUpdate { ref from, ref to, dry_run } => {
-            self_update(from.as_deref(), to.as_deref(), dry_run)
+        Cmd::SelfUpdate { ref from, ref to, dry_run, auto } => {
+            self_update(from.as_deref(), to.as_deref(), dry_run, auto)
         }
         _ => run_client(&cli),
     }
@@ -894,20 +903,65 @@ fn update(from: Option<&str>, to: Option<&str>, dry_run: bool, force: bool) {
 /// **always exits 0**, including when the swap itself fails — a machine left on yesterday's build is
 /// a much smaller problem than a fleet that did not start because an update check went wrong. A
 /// failure is still said out loud, on stderr, rather than swallowed.
-fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool) {
+fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) {
+    use agent_msg_bus::autoupdate as au;
     use agent_msg_bus::update as up;
 
-    let to = to.map(std::path::PathBuf::from).unwrap_or_else(up::default_install_path);
+    let to = to.map(std::path::PathBuf::from).unwrap_or_else(au::installed_path);
     let cfg_source = agent_msg_bus::hook::load_config().map(|c| c.update_source).unwrap_or_default();
     let env_source = std::env::var("AMB_UPDATE_SOURCE").unwrap_or_default();
 
+    // `--auto` is what the session-start hook runs. Gated here, under a lock, because the hook only
+    // peeked at the stamp: two sessions starting together both saw "due". The stamp is written
+    // BEFORE the attempt, so a failed one (offline, rate limited) still counts.
+    let _lock;
+    if auto && !dry_run {
+        let dir = to.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        if !au::due(&dir) {
+            println!("self-update: the last attempt was under 6 hours ago; nothing to do.");
+            return;
+        }
+        let Some(lock) = au::try_lock(&dir) else {
+            println!("self-update: another update is running; nothing to do.");
+            return;
+        };
+        if !au::due(&dir) {
+            println!("self-update: another session just tried; nothing to do.");
+            return;
+        }
+        if let Err(e) = au::mark(&dir) {
+            println!("self-update: cannot write the stamp in {} ({e}); nothing to do.", dir.display());
+            return;
+        }
+        _lock = lock;
+    }
+
     let Some(from) = up::resolve_source(from, Some(env_source.as_str()), Some(cfg_source.as_str()))
     else {
-        println!(
-            "self-update: no source configured on this machine; nothing to do. Set `update_source` \
-             in the config file (or AMB_UPDATE_SOURCE) to the binary this machine should install \
-             from. There is deliberately no implicit source — see `update` for the by-hand path."
-        );
+        // No explicit source: the latest GitHub release, unless switched off.
+        if !au::enabled() {
+            println!(
+                "self-update: no source configured and automatic updates are off (AMB_AUTO_UPDATE \
+                 or `auto_update` in the config file); nothing to do."
+            );
+            return;
+        }
+        match au::run(&au::api_base(), &au::repo(), &to, dry_run, &|_, _| Ok(())) {
+            au::Outcome::Nothing(why) => println!("self-update: {why}."),
+            au::Outcome::Failed(why) => eprintln!("self-update: FAILED: {why} - continuing."),
+            au::Outcome::Installed { version, to, backup } => {
+                println!("self-update: installed {version} at {} from the GitHub release", to.display());
+                println!("self-update: previous build kept at {}", backup.display());
+                let holders = up::processes_still_on_the_old_build();
+                if !holders.is_empty() {
+                    println!(
+                        "self-update: {} process(es) still run the old build - nothing was killed, \
+                         by design; each picks the new one up when it next starts.",
+                        holders.len()
+                    );
+                }
+            }
+        }
         return;
     };
     if !from.exists() {

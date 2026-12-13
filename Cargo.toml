@@ -39,6 +39,8 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 # ureq already uses. No default features, and the ring provider named explicitly: the defaults pull
 # aws-lc-rs, which needs cmake and NASM to build and would break the Windows and Linux builds alike.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# SHA-256 for the release download check (src/autoupdate.rs). Already compiled: it is the crypto provider rustls uses above, so this names it, it does not add a build.
+ring = "0.17"
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
 # Signed senders (docs/signed-senders.md). Default features only: no `rand_core`, so no second RNG

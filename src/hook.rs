@@ -435,6 +435,29 @@ fn self_command() -> String {
     }
 }
 
+/// Start `self-update --auto` in the background when an automatic update is on and due.
+///
+/// **Never in the hook's time.** The check that decides is one small file read; the update itself is
+/// a detached process the hook does not wait for, with no pipe in common with it (a child holding
+/// the hook's stdout would keep the hook open until it ended). `--auto` does the real gating again
+/// under a lock, so two sessions starting together cannot both update, and the stamp is written
+/// there, so a failed attempt still counts. Every error here is swallowed: a hook that cannot start
+/// an update is still a hook.
+fn spawn_auto_update() {
+    if !crate::autoupdate::enabled() {
+        return;
+    }
+    let installed = crate::autoupdate::installed_path();
+    let Some(dir) = installed.parent() else { return };
+    if !crate::autoupdate::due(dir) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["self-update", "--auto"]);
+    let _ = crate::update::spawn_detached(cmd);
+}
+
 fn quiet() -> ! {
     println!(r#"{{"hookSpecificOutput":{{"hookEventName":"SessionStart"}}}}"#);
     std::process::exit(0);
@@ -593,6 +616,10 @@ pub fn run() -> ! {
         Some(c) => c,
         None => quiet(), // no bus on this machine: do nothing, silently and successfully
     };
+
+    // Before anything that can end the hook early (every `emit` below exits), and costing only a
+    // file read when nothing is due: it never waits, and never fails the hook.
+    spawn_auto_update();
 
     // A malformed payload must NOT be defaulted away. The first version used unwrap_or_default(),
     // which turned a parse failure into a plausible-looking address derived from whatever the

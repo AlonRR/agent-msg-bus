@@ -2,6 +2,7 @@
 /// version it is not — which is the entire point of putting it on the wire.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod autoupdate;
 pub mod client;
 pub mod hook;
 pub mod identity;

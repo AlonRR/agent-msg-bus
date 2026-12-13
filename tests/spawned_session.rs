@@ -77,7 +77,9 @@ fn command(rig: &Rig, requested: Option<&str>) -> Command {
         .env_remove("AMB_URL")
         .env_remove("AMB_TOKEN")
         .env_remove("AMB_CA_FILE")
-        .env_remove("AMB_ADDRESS");
+        .env_remove("AMB_ADDRESS")
+        // The hook would start a background self-update of whatever is installed on this machine.
+        .env("AMB_AUTO_UPDATE", "0");
     if let Some(a) = requested {
         c.env("AMB_ADDRESS", a);
     }
