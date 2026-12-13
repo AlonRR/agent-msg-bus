@@ -22,6 +22,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.4.43] — 2026-12-13
+
 ### Added
 
 - **Signed senders** (design: `docs/signed-senders.md`). `serve --keys <file>` names a JSON file of
