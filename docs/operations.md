@@ -391,3 +391,30 @@ that depends on a newer broker (see the 🔴 note in section 3).
 
 The script's tests (`scripts/test-swap-broker.sh`) run under `cargo test` on Linux. They use fake
 builds that answer `/health` and a fake `systemctl`, and cover every row of the exit table.
+
+### The automated path
+
+A timer on the broker's host can take a patch release unattended; the design, the decisions and the
+exact call sequence are in [broker-auto-update.md](broker-auto-update.md). The pieces in this
+repository, each safe to use by hand:
+
+- `scripts/swap-broker.sh` takes optional settings, all off by default: `AMB_REHEARSE=1` (the new build,
+  then the old build, on a copy of the database, before the real swap), `AMB_ASSERT_UNCHANGED=1` (the
+  running command line and `systemctl cat` of the unit must not change), `AMB_SMOKE_CMD` (a command
+  that proves the broker writes, run in the rehearsal, after the swap and after a rollback), `AMB_KEEP=n`
+  (after a good swap keep the newest n backups and rollback binaries), `AMB_ENFORCE_WINDOW=1`. Its last
+  line is always `AMB-RESULT status=... exit=...` for a program to read. On exit `2` it first keeps the
+  database as it stands in `<data>/postswap-<version>/`.
+- `scripts/broker-roundtrip.sh <machine>` sends, reads, acks and forgets between two test addresses
+  through the client. `/health` answers on a broker that cannot write; this does not. Use it as the
+  smoke command.
+- `scripts/check-release.sh <repo> <tag> <allowed-signers> <installed-version>` says whether a tag may
+  be taken: signed by an allowed key, annotated, on `main`, `Cargo.toml` equal, not moved, old enough
+  (24 h for a patch, 72 h for a minor), and for a minor only if its signed message has the line
+  `Broker-update: auto`.
+- `scripts/run-window.sh start|swap` answers whether a run may begin or a swap may start, from settings
+  (`AMB_WINDOW_*`). The defaults keep it out of 22:00-09:00.
+
+A rollback is the binary alone. `tests/schema_additive.rs` and the `downgrade` job in CI keep that true:
+the store's open path only adds, and the previous release's binary opens a database the current build
+has written to.

@@ -11,7 +11,12 @@ the binary can lie about which build it is, is a tag that does not match. Releas
 1. Move the `[Unreleased]` entries under a new dated heading.
 2. Bump `version` in `Cargo.toml` to match that heading.
 3. `cargo test` — the version test is part of it.
-4. Commit, then `git tag -a vX.Y.Z -m "vX.Y.Z"`, then push the branch **and** the tag.
+4. Commit, then `git tag -a vX.Y.Z -m "vX.Y.Z"` (SSH-**signed**, `git tag -s`: the automatic broker
+   update acts only on a signed annotated tag on `main`), then push the branch **and** the tag. For a
+   **minor** release the owner wants the broker to take unattended, add the line `Broker-update: auto`
+   to the tag message (a line of its own, after a blank line); with no such line, or `Broker-update:
+   manual`, a minor waits for the owner's yes. A patch needs no line. See
+   [docs/broker-auto-update.md](docs/broker-auto-update.md).
 5. Move the `release` branch to the tag, fast-forward only: on GitHub the release workflow does it; on
    any other remote, `git push <remote> vX.Y.Z^{commit}:refs/heads/release`. Machines that follow
    the mod's latest release (claude-code-mod/README.md) read that branch. A change to the mod bumps
@@ -25,6 +30,23 @@ protocol changed. Everything else bumps the patch. The storage behind the wire c
 explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
+
+### Automatic broker update, the repository's side (docs/broker-auto-update.md)
+
+- **`swap-broker.sh` can rehearse and check itself.** Off unless set: `AMB_REHEARSE=1` proves the new
+  build, then the old build, on a copy of the database before the swap; `AMB_ASSERT_UNCHANGED=1`
+  requires the running command line and the unit text to be the same after; `AMB_SMOKE_CMD` is a
+  caller's write check run in the rehearsal, after the swap and after a rollback; `AMB_KEEP=n` keeps
+  the newest n backups and rollback binaries after a good swap; `AMB_ENFORCE_WINDOW=1` refuses outside
+  the run window. On exit 2 the database as it stands is kept as `postswap-<v>`. The last line printed
+  is now always one `AMB-RESULT` line for a program to read.
+- **New scripts.** `check-release.sh` (a verdict on a tag: signed, annotated, on main, version equal,
+  not moved, soak, pin, hold, and `Broker-update: auto` for a minor), `broker-roundtrip.sh` (does the
+  broker write), `run-window.sh` (configurable run window, default 09:00-20:00 start, 21:00 swap
+  limit, every day), `downgrade-check.sh`.
+- **Tests.** `tests/schema_additive.rs`: the store's open path only adds, and an old-schema database
+  opens with its rows. CI job `downgrade`: the previous release's binary opens a database this build
+  wrote, and passes a round trip. The release steps above gain the `Broker-update:` tag line.
 
 ## [0.5.1] — 2026-12-13
 
