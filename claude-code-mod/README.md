@@ -174,7 +174,9 @@ drain clock); `watch` always holds one, as a member with the gate open and on th
 before (with its fallback name) with it closed. Whether the gate is open is read once the mod finds
 the address, at session start or at the first `whoami` that answers; a broker upgraded under a
 running session is picked up at the next session or reload, so the session never changes address
-mid-run.
+mid-run. For the same reason a later `whoami` that answers closed with no pin behind it (a broker or
+relay that could not be asked counts as closed) is ignored once the session is a member, and a watch
+that ends is restarted as a member, never on the repo address; a pin ends the watch for good.
 
 **The band** shows one row, the session's own count first and the repo mailbox's after it, labelled
 shared. A row with no mail is not drawn; with the gate closed the row is the 0.4 text.
@@ -198,7 +200,9 @@ member's frame per message (the one connected longest); on every other member's 
 nothing more. A flag the mod did not see, such as mail that was already waiting at start or the
 frame of a session reloaded since, wakes nothing. `drained`, the notice that this session's mail was
 moved to the repo mailbox while it was away, is a wake kind by default, because another session may
-already have acted on that mail.
+already have acted on that mail. A repo message must pass the same rules as any other (`wakeKinds`
+or the warm window, the `fyi` limit) as well as carry the flag. With `mode` `poll` no frames arrive,
+so repo mail never wakes.
 
 ⚠️ **`watch` mode subscribes the session's address.** That is a real change in how the session sits
 on the bus. The session shows as live in `peers`. A second session in the same repo binds its own
@@ -244,9 +248,10 @@ session only: `claude --plugin-dir <path to the clone>/claude-code-mod`.
 ## What has been checked
 
 - `claude plugin validate`: passes.
-- `claude plugin test` (0.5.0): 124 tests, the 107 of 0.4.1 unchanged and 17 added for the held watch, the
-  two counts and the repo-mail wake; 10 of the 17 failed on 0.4.1 first (the 7 that passed describe what
-  stays: polling with a closed gate or a pin, `poll` mode, own-mail waking, the old band text).
+- `claude plugin test` (0.5.0): 127 tests, the 107 of 0.4.1 unchanged and 20 added for the held watch, the
+  two counts and the repo-mail wake; 14 of the 20 fail on the 0.4.1 module (the 6 that pass there describe
+  what stays: polling with a closed gate or a pin, `poll` mode, `watch` mode with a closed gate, own-mail
+  waking, the old band text). Not type-checked: no TypeScript in this environment.
 - `claude plugin test` (0.4.0): 87 tests, against a stand-in for the CLI. The 27 added in 0.4.0 cover
   the warm window, the 10-minute limit and its timer, "Re" subjects, once-only wakes across a restart,
   non-interactive runs, the pointer-only text (marker strings in subject, body and sender) and the

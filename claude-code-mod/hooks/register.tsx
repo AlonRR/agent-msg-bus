@@ -376,6 +376,9 @@ async function identify($: EngineInterface, s: State): Promise<boolean> {
     }
     return false
   }
+  // A member stays one: an answer that reads closed with no pin behind it is a blip (a broker or relay
+  // that could not be asked counts as closed), and taking it would turn the watch into one on the repo address.
+  if (repoOf(s.me) !== undefined && repoOf(v) === undefined && !v.pinned) return true
   if (s.me?.inbox !== v.inbox) s.last = undefined
   s.me = v
   return true
@@ -383,6 +386,8 @@ async function identify($: EngineInterface, s: State): Promise<boolean> {
 
 async function readOnce($: EngineInterface, s: State): Promise<void> {
   if (s.me === undefined) return
+  // Wake flags present now: a flag that lands while this read is in flight belongs to mail this read may not have seen.
+  const flagged = [...s.repoWake]
   const r = await run($, s, ['read', s.me.inbox, '--unread', '--json', '--limit', String(SHOWN)])
   let inbox = r.ok && !r.truncated ? parse(r.stdout) : undefined
   let listed = true
@@ -421,7 +426,7 @@ async function readOnce($: EngineInterface, s: State): Promise<void> {
   // A wake flag is kept only while its message waits, so the set stays the size of the backlog.
   if (listed && shown.total <= messages.length) {
     const waiting = new Set(messages.map(m => m.id))
-    for (const id of s.repoWake) if (!waiting.has(id)) s.repoWake.delete(id)
+    for (const id of flagged) if (!waiting.has(id)) s.repoWake.delete(id)
   }
   await quietly(update($, inboxAtom, () => listing))
   // An acked message closes; an empty inbox folds the list, so new mail arrives as one row.
@@ -752,7 +757,11 @@ function startWatch($: EngineInterface, s: State): void {
   s.watching = true
   void watchOnce($, s).then(() => {
     $.ui.status('bus: watch stopped; restarting')
-    $.clock.after(WATCH_RESTART_MS, () => startWatch($, s))
+    $.clock.after(WATCH_RESTART_MS, () => {
+      // The answer may have changed since (a pin): a watch is restarted only if one is still held.
+      if (holdsWatch(s)) startWatch($, s)
+      else s.watching = false
+    })
   })
 }
 

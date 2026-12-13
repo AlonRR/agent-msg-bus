@@ -28,6 +28,8 @@ type World = {
   whoamiTakesMs: number
   waiting: Header[]
   readFails: boolean
+  /** How long a listing read takes on the mocked clock; it answers with what was waiting when it began. */
+  readTakesMs: number
   /** The listing read comes back cut at the output limit, as 20 large bodies would. */
   readTruncated: boolean
   runs: string[][]
@@ -71,6 +73,7 @@ function world(on: On, stored: Record<string, unknown> = {}, env: Record<string,
     whoamiTakesMs: 0,
     waiting: [],
     readFails: false,
+    readTakesMs: 0,
     readTruncated: false,
     runs: [],
     envs: [],
@@ -116,6 +119,7 @@ function world(on: On, stored: Record<string, unknown> = {}, env: Record<string,
       // `--no-repo` (only a member asks) reads the session's own mailbox alone.
       const pool = e.argv.includes('--no-repo') ? w.waiting.filter(m => (m as { mailbox?: string }).mailbox !== 'machine-a/repo') : w.waiting
       const out = JSON.stringify({ addr: e.argv[2], total: pool.length, messages: pool.slice(0, limit) })
+      if (w.readTakesMs > 0 && limit > 0) await w.clock.sleep(w.readTakesMs)
       if (w.readTruncated && limit > 0) return answer(0, out.slice(0, out.length - 20), '', true)
       return answer(0, out)
     }
@@ -1529,6 +1533,7 @@ describe('session address: one held watch, two mailboxes', () => {
 
   const frame = (n: number, mailbox: string, extra: Record<string, unknown> = {}) =>
     JSON.stringify({ id: header(n).id, from: 'machine-a/peer', to: mailbox, kind: 'fyi', subject: `subject ${n}`, mailbox, ...extra }) + '\n'
+  const connected = (bound: string) => JSON.stringify({ _watch: 'connected', at: '2026-10-14T12:00:00Z', detail: `subscribed as ${bound} via 127.0.0.1:9451` }) + '\n'
   const cursor = (mailbox: string, upTo: string) => JSON.stringify({ frame: 'cursor', mailbox, up_to: upTo }) + '\n'
 
   test('an open gate holds exactly one session watch, a member of the repo mailbox, and runs no poll timer', async ($, on) => {
@@ -1715,6 +1720,60 @@ describe('session address: one held watch, two mailboxes', () => {
     await start($, w)
     expect(w.runs.some(r => r.includes('--no-repo'))).toBe(true)
     expect(await bandHead($)).toBe('bus: 22 unread for machine-a/repo.0123abcd · 5 shared in machine-a/repo · show')
+  })
+
+  test('a wake flag that arrives while a read is in flight survives that read', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    w.readTakesMs = 3_000
+    holding(on, w, [frame(1, REPO, { kind: 'request', wake: true })])
+    await start($, w)
+    // The first read began with nothing waiting; the mail is stored, and its frame lands a second in.
+    w.waiting = [shared(1, { kind: 'request' })]
+    await w.clock.advance(1_000)
+    await w.clock.advance(3_000)
+    await w.clock.advance(3_000)
+    expect(w.prompts.length).toBe(1)
+  })
+
+  test('a whoami that answers closed during a blip does not turn the watch into one on the repo address', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    const spawned: string[][] = []
+    on('process.spawn', async function* ($, e) {
+      spawned.push([...e.argv])
+      await w.clock.sleep(1_000)
+      if (spawned.length === 1) yield { stream: 'stdout' as const, text: connected(SESSION) }
+      await w.clock.sleep(1_000)
+      return { value: { code: 0, signal: null } }
+    })
+    await start($, w)
+    // `connected` asks whoami again, and the broker is unreachable for that one answer: the gate reads closed.
+    w.whoami = JSON.stringify(ME)
+    await w.clock.advance(1_000)
+    await w.clock.advance(60_000)
+    expect(spawned.length).toBeGreaterThan(1)
+    for (const argv of spawned) expect(argv).toEqual([BIN, 'watch', SESSION, '--member-of', REPO])
+    // And what the mod reads stays the session address.
+    expect(w.runs.filter(r => r[1] === 'read').every(r => r[2] === SESSION)).toBe(true)
+  })
+
+  test('a session that becomes pinned stops holding a watch in auto mode', async ($, on) => {
+    const w = world(on)
+    w.whoami = JSON.stringify(OPEN)
+    const spawned: string[][] = []
+    on('process.spawn', async function* ($, e) {
+      spawned.push([...e.argv])
+      await w.clock.sleep(1_000)
+      if (spawned.length === 1) yield { stream: 'stdout' as const, text: connected(SESSION) }
+      await w.clock.sleep(1_000)
+      return { value: { code: 0, signal: null } }
+    })
+    await start($, w)
+    w.whoami = JSON.stringify({ ...ME, pinned: true, fallback: null, address: 'machine-a/pinned', inbox: 'machine-a/pinned', member_of: null })
+    await w.clock.advance(1_000)
+    await w.clock.advance(60_000)
+    expect(spawned.length).toBe(1)
   })
 
   test('a closed gate keeps the band text of today', async ($, on) => {

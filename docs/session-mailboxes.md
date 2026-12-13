@@ -371,4 +371,8 @@ Built in the 0.5.0 address-derivation change (`CHANGELOG.md`, Unreleased). The c
 - **Waking:** the mod remembers the ids of repo-mailbox frames that carried `wake: true`, in memory
   only, and wakes for repo mail only if its id is there. A reload forgets them; that errs towards not
   waking. `drained` is in the default `wakeKinds`.
+- **A member stays one.** A `whoami` answer that reads closed with no pin (the gate counts an
+  unreachable broker as closed) is ignored once the session is a member; a watch that ends is
+  restarted only while a watch is still held, always as a member. A wake flag is pruned only if it
+  was already known when the read that prunes it began.
 
