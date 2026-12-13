@@ -1,0 +1,13 @@
+# Passed to the bundled SQLite build by libsqlite3-sys (it reads LIBSQLITE3_FLAGS).
+#
+# SQLITE_ENABLE_SETLK_TIMEOUT=1 makes SQLite's Windows VFS wait for a contended lock in the
+# operating system, for as long as the busy timeout allows, instead of returning BUSY to the
+# built-in busy handler, which sleeps 1 to 100 ms between tries. A Windows sleep rounds up to the
+# 15.6 ms timer tick, so a crowd of writers all wake on the same tick, one wins, the rest sleep
+# again, and the last of them runs past `busy_timeout` and fails with "database is locked". SQLite
+# 3.46 to 3.55 (rusqlite 0.32 to 0.44) made that worse. The Unix VFS in this SQLite ignores the
+# option and keeps polling, so it changes nothing there.
+#
+# A value already in the environment wins over this one (no `force`).
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_SETLK_TIMEOUT=1"

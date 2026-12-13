@@ -47,6 +47,14 @@ explicitly not part of it and can change in a patch.
   The decision is one function in `src/server.rs`, `unsigned_for_keyed_address`.
 - Dependencies: `ed25519-dalek` 2 and `getrandom` 0.3.
 
+### Fixed
+
+- **Many writers on one database file were slower and could fail with "database is locked" on
+  Windows after the SQLite upgrade above.** The bundled SQLite is now built with
+  `SQLITE_ENABLE_SETLK_TIMEOUT=1` (`.cargo/config.toml`), so its Windows file layer waits for a
+  contended lock in the operating system, up to `busy_timeout`, instead of sleeping and retrying.
+  No effect on Linux. Measured on the 100-writer unit test: median 2.6 s down to 0.4 s.
+
 ### Security
 
 - Dependencies raised past their advisories (`Cargo.lock` only): `serde_json` 1.0.151 to 1.0.157
