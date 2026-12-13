@@ -180,7 +180,9 @@ fn successor_pid(log: &str) -> Option<u32> {
 async fn a_relay_restarts_onto_a_newer_installed_build_and_a_watch_reconnects() {
     let installed_dir = scratch("installed");
     let installed = installed_copy(&installed_dir);
-    let mut rig = start_relay("restart", &installed, &[]).await;
+    // The first check comes 3 s after start, not 200 ms: on a slow runner (GitHub's Windows one,
+    // 13 Dec 2026) the relay had already restarted before the starting version below was read.
+    let mut rig = start_relay("restart", &installed, &[("AMB_RELAY_RESTART_CHECK_MS", "3000")]).await;
     let port = rig.port;
     assert_eq!(health(port).as_deref(), Some(OLD), "the relay should start out reporting the old build");
 
