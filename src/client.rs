@@ -377,8 +377,87 @@ impl Client {
     }
 
     pub fn ack(&self, addr: &str, up_to_id: &str) -> Result<(), ClientError> {
-        self.post("/ack", serde_json::json!({"addr": addr, "up_to_id": up_to_id}))?;
+        self.ack_by(addr, up_to_id, None)
+    }
+
+    /// `ack`, naming the acking session's own address (`by`). The broker leaves that session's
+    /// socket out of the `cursor` frame the ack makes, and records it as `handled_by` on each
+    /// drained copy the ack is the first to pass. A broker that does not know `by` ignores it.
+    pub fn ack_by(&self, addr: &str, up_to_id: &str, by: Option<&str>) -> Result<(), ClientError> {
+        let mut body = serde_json::json!({"addr": addr, "up_to_id": up_to_id});
+        if let Some(b) = by {
+            body["by"] = b.into();
+        }
+        self.post("/ack", body)?;
         Ok(())
+    }
+
+    /// Does this broker serve session addresses (the 0.5.0 gate)? Asked of `/health`, never assumed.
+    /// Only a session-shaped name needs the question, and the agent keeps its connection alive, so
+    /// the two or three requests a covering command makes share one.
+    pub fn session_gate(&self) -> crate::hook::Gate {
+        crate::hook::broker_gate(self.broker_health().as_ref())
+    }
+
+    /// What is unread in `addr`'s mailbox and in the repo mailbox `repo` it is a member of, as one
+    /// list oldest first, each message with the mailbox it is in, and the two totals added. A
+    /// message that is in both (a drained name resolves to the repo mailbox) is listed once, under
+    /// the first. `limit` bounds the list, not either mailbox, so the oldest `limit` of the whole
+    /// are shown and acking up to the last skips nothing.
+    pub fn read_unread_covering(
+        &self,
+        addr: &str,
+        repo: &str,
+        limit: usize,
+    ) -> Result<(Vec<(crate::store::Message, String)>, usize), ClientError> {
+        let (own, own_total) = self.read_unread(addr, limit)?;
+        let (shared, shared_total) = self.read_unread(repo, limit)?;
+        let (merged, dups) = merge_by_id(own, addr, shared, repo);
+        let total = (own_total + shared_total).saturating_sub(dups);
+        Ok((merged.into_iter().take(limit).collect(), total))
+    }
+
+    /// `read`'s stored log, for both mailboxes, oldest first, the newest `limit` of the two.
+    pub fn read_covering(
+        &self,
+        addr: &str,
+        repo: &str,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(crate::store::Message, String)>, ClientError> {
+        let own = self.read(addr, since, limit)?;
+        let shared = self.read(repo, since, limit)?;
+        let (mut merged, _) = merge_by_id(own, addr, shared, repo);
+        if merged.len() > limit {
+            merged = merged.split_off(merged.len() - limit);
+        }
+        Ok(merged)
+    }
+
+    /// Ack `up_to_id` across `addr`'s mailbox and the repo mailbox `repo`, without moving the repo's
+    /// shared cursor further than the caller's own view of it.
+    ///
+    /// The session's own mailbox is acked to `up_to_id` as an ack always was. The repo mailbox is
+    /// acked only to the newest unread message in it at or before `up_to_id`, and not at all when
+    /// there is none: its cursor is shared, so moving it past mail the caller was never shown
+    /// would hide that mail from every other session in the repo. Returns what was acked where.
+    pub fn ack_covering(
+        &self,
+        addr: &str,
+        repo: &str,
+        up_to_id: &str,
+        by: &str,
+    ) -> Result<Vec<(String, String)>, ClientError> {
+        // The repo's unread ids first, so a failure to read it leaves nothing half done.
+        let (shared, _) = self.read_unread(repo, ACK_SCAN)?;
+        let repo_target = shared.iter().map(|m| m.id.as_str()).filter(|id| *id <= up_to_id).max().map(str::to_string);
+        self.ack_by(addr, up_to_id, Some(by))?;
+        let mut done = vec![(addr.to_string(), up_to_id.to_string())];
+        if let Some(id) = repo_target {
+            self.ack_by(repo, &id, Some(by))?;
+            done.push((repo.to_string(), id));
+        }
+        Ok(done)
     }
 
     /// Stored history for an address. Does not consume or advance the cursor.
@@ -574,6 +653,35 @@ impl Client {
         let host = self.base.strip_prefix("http://").unwrap_or(&self.base);
         Ok(format!("ws://{}/sub?addr={}&token={}", host, urlencode(addr), urlencode(&self.token)))
     }
+}
+
+/// How many of the repo mailbox's unread messages `ack_covering` looks at to place its cursor.
+const ACK_SCAN: usize = 1000;
+
+/// Two mailboxes' messages as one list, oldest first, each tagged with its mailbox, a message in
+/// both listed once under `first`. Also how many were in both.
+fn merge_by_id(
+    first_msgs: Vec<crate::store::Message>,
+    first: &str,
+    second_msgs: Vec<crate::store::Message>,
+    second: &str,
+) -> (Vec<(crate::store::Message, String)>, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut dups = 0;
+    for (m, mb) in first_msgs
+        .into_iter()
+        .map(|m| (m, first))
+        .chain(second_msgs.into_iter().map(|m| (m, second)))
+    {
+        if seen.insert(m.id.clone()) {
+            out.push((m, mb.to_string()));
+        } else {
+            dups += 1;
+        }
+    }
+    out.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+    (out, dups)
 }
 
 /// Accept a `/messages?unread=1` reply only if the broker says it honoured the flag.

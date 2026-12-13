@@ -191,7 +191,42 @@ async fn pump(local: WebSocket, st: RelayState, addr: String, member_of: Option<
     // difference between the two is what a sleeping laptop hides.
     let mut retrying = Duration::ZERO;
 
+    // Said once per refusal, like the outage notices: a relay that retries must not drip.
+    let mut announced_too_old = false;
+
     loop {
+        // A session that asks to be a member is asking for repo mail the broker must fan out. An
+        // upstream that predates session addresses ignores the parameter and would deliver the
+        // session's own mailbox only, so repo mail would be lost without a word. Asked of the
+        // broker's `/health` before every connect that carries `member_of`, and refused loudly,
+        // with the reason, until the broker is new enough. A broker that cannot be asked is not
+        // refused: the connect below fails, and reports it, the ordinary way.
+        if member_of.is_some() {
+            if let crate::hook::Gate::Closed(why) = upstream_gate(&st).await {
+                if !announced_too_old {
+                    let detail = format!(
+                        "not connecting: this session reads a repo mailbox (member_of), and the \
+                         broker {why}. Mail sent to the repo address would never reach it. Retrying; \
+                         it connects once the broker is upgraded."
+                    );
+                    let _ = ltx.send(Ws::Text(status_frame(&addr, "upstream_too_old", &detail).into())).await;
+                    announced_too_old = true;
+                }
+                log_event(&addr, &format!("upstream refused for member_of ({why}); retrying in {backoff}s"));
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                    down = lrx.next() => {
+                        if matches!(down, None | Some(Err(_)) | Some(Ok(Ws::Close(_)))) {
+                            release(&st);
+                            return;
+                        }
+                    }
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+            announced_too_old = false;
+        }
         let attempt_started = std::time::Instant::now();
         // Bounded, so that no attempt which was genuinely running can exceed CONNECT_TIMEOUT on any
         // OS. That bound is what lets `booked_attempt` treat a longer measurement as suspension.
@@ -322,6 +357,17 @@ async fn pump(local: WebSocket, st: RelayState, addr: String, member_of: Option<
         retrying += Duration::from_secs(backoff);
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+}
+
+/// Whether the upstream broker serves session addresses, asked of its `/health`. Blocking HTTP, so
+/// off the async threads.
+async fn upstream_gate(st: &RelayState) -> crate::hook::Gate {
+    let (base, token, tls) = (st.broker.to_string(), st.token.to_string(), st.tls.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::client::Client::with_tls(&base, &token, Duration::from_secs(5), tls).session_gate()
+    })
+    .await
+    .unwrap_or(crate::hook::Gate::Unreachable)
 }
 
 /// Build the upstream `/sub` URL. Kept here so the token is assembled in one place.

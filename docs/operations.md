@@ -103,6 +103,27 @@ aliased to it (`docs/session-mailboxes.md`, "The drain"). The broker logs a `dra
 - **Schema.** Four columns on `messages` (`drained_from`, `original_id`, `handled_by`, `handled_at`)
   and a `drainable` table, added in place on an existing database.
 
+### Rolling out session addresses (0.5.0)
+
+From 0.5.0 a client derives a per-session address (`usage.md`, *Session addresses*) only when the
+broker's `/health` reports 0.5.0 or later, so **upgrade the broker first**. Until it is upgraded, a
+0.5.0 client keeps the repo address and everything works as before; nothing needs switching off.
+
+- **The gate is one constant**, `hook::SESSION_ADDRESS_MIN_BROKER`, checked by the hook, `whoami`,
+  `read`/`ack` of a session-shaped name, and the relay.
+- **The relay** asks its upstream's `/health` before every connect that carries `member_of`, and does
+  not connect below the gate: it sends the session a `_relay` frame `upstream_too_old` naming the
+  broker's version and retries (1 s, doubling to 30 s) until it is upgraded. A subscription with no
+  `member_of` is not checked. A relay at 0.5.0 behind an older broker therefore serves ordinary
+  sessions as before and refuses only members. Restarting a relay is a decision for its machine.
+- **Mixed fleets are fine.** An older client reads the repo address as before, and still reads the
+  repo mailbox; only mail sent to a session address is invisible to it. Sessions that read their
+  own mail through `read <session address>` (the inbox mod) need the 0.5.0 client on that machine.
+- **Wake for repo mail** (`"wake": true` on one member's frame) is a broker behaviour from this
+  change, and needs no setting. It is the longest-connected live member.
+- **Before the release commit**, `Cargo.toml` is still 0.4.x: a build from `main` reports that, no
+  real broker opens the gate, and every client keeps the repo address.
+
 ### systemd, and the hardening trap
 
 Standard hardening is correct here, with one caveat that will cost you an afternoon:

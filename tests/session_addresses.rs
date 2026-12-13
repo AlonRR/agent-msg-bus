@@ -1,0 +1,450 @@
+//! Session addresses (docs/session-mailboxes.md, increment 3; the 0.5.0 change to how addresses are
+//! derived), through the real binary against a real broker.
+//!
+//! The version gate reads the broker's `/health`, and before the release commit no real build
+//! reports 0.5.0, so each rig serves the real broker behind a `/health` of the version the test
+//! wants (`common::app_reporting`). What the client does next is the real thing.
+
+mod common;
+
+use agent_msg_bus::client::{urlencode, Client};
+use agent_msg_bus::hub::{Auth, Hub};
+use agent_msg_bus::server::AppState;
+use agent_msg_bus::store::Store;
+use futures_util::StreamExt;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite;
+
+const TOKEN: &str = "session-address-test-token"; // secret-gate: allow
+const SESSION_ID: &str = "0123abcd-0000-0000-0000-000000000000";
+const REPO: &str = "machine-a/thing";
+const SESSION: &str = "machine-a/thing.0123abcd";
+const OTHER: &str = "machine-a/thing.99999999";
+const SENDER: &str = "machine-a/sender";
+const NEW: &str = "0.5.0";
+const OLD: &str = "0.4.43";
+const WAIT: Duration = Duration::from_secs(8);
+static N: AtomicU32 = AtomicU32::new(0);
+
+struct Rig {
+    base: String,
+    home: PathBuf,
+    cwd: PathBuf,
+}
+
+/// A broker that reports `version`, a scratch home whose config points at it (the relay is the
+/// broker's own port: the hook asks it only for `/health`), and a working folder named `thing`.
+async fn rig(version: &'static str) -> Rig {
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("amb-sessaddr-{}-{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
+    let home = dir.join("home");
+    let cwd = dir.join("thing");
+    std::fs::create_dir_all(home.join(".agent-msg-bus")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let tokens = dir.join("tokens.json");
+    std::fs::write(&tokens, format!(r#"{{"machine-a":"{TOKEN}"}}"#)).unwrap();
+    let state = AppState {
+        store: Arc::new(Mutex::new(Store::open(dir.join("bus.db").to_str().unwrap()).unwrap())),
+        hub: Arc::new(Hub::new()),
+        auth: Arc::new(Auth::from_file(tokens.to_str().unwrap()).unwrap()),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, common::app_reporting(state, version)).await.unwrap() });
+    let base = format!("http://127.0.0.1:{port}");
+    let config = serde_json::json!({
+        "url": base, "machine": "machine-a", "token": TOKEN, "relay": format!("127.0.0.1:{port}"),
+    });
+    std::fs::write(home.join(".agent-msg-bus").join("config.json"), config.to_string()).unwrap();
+    Rig { base, home, cwd }
+}
+
+fn command(rig: &Rig) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_agent-msg-bus"));
+    c.current_dir(&rig.cwd)
+        .env("USERPROFILE", &rig.home)
+        .env("HOME", &rig.home)
+        .env("CLAUDE_CODE_SESSION_ID", SESSION_ID)
+        .env_remove("AMB_URL")
+        .env_remove("AMB_TOKEN")
+        .env_remove("AMB_CA_FILE")
+        .env_remove("AMB_ADDRESS");
+    c
+}
+
+async fn blocking<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    tokio::task::spawn_blocking(f).await.unwrap()
+}
+
+async fn session_start(rig: &Rig) -> String {
+    let mut c = command(rig);
+    let payload = serde_json::json!({"session_id": SESSION_ID, "cwd": rig.cwd}).to_string();
+    blocking(move || {
+        let mut child =
+            c.arg("session-start").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().to_string()
+    })
+    .await
+}
+
+/// The binary with `args`, as this session would run it: its stdout and success.
+async fn run(rig: &Rig, args: &[&str]) -> (bool, String, String) {
+    let mut c = command(rig);
+    c.args(["--url", &rig.base, "--token", TOKEN]).args(args);
+    blocking(move || {
+        let out = c.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    })
+    .await
+}
+
+async fn json(rig: &Rig, args: &[&str]) -> serde_json::Value {
+    let (ok, out, err) = run(rig, args).await;
+    assert!(ok, "{out}{err}");
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("not one JSON document ({e}): {out}"))
+}
+
+async fn send(rig: &Rig, to: &'static str, subject: &'static str) -> String {
+    let c = Client::new(&rig.base, TOKEN);
+    blocking(move || c.send(SENDER, to, "fyi", subject, "b", "").unwrap()).await
+}
+
+/// Both mailboxes registered, as a session that has joined its repo leaves them.
+async fn register_both(rig: &Rig) {
+    let c = Client::new(&rig.base, TOKEN);
+    blocking(move || {
+        c.register(REPO, "", "machine-a", "thing", "/x", 1).unwrap();
+        c.register(SESSION, SESSION_ID, "machine-a", "thing", "/x", 1).unwrap();
+        c.register(SENDER, "", "machine-a", "sender", "/x", 1).unwrap();
+    })
+    .await;
+}
+
+async fn known(rig: &Rig) -> Vec<agent_msg_bus::client::KnownPeer> {
+    let c = Client::new(&rig.base, TOKEN);
+    blocking(move || c.peers(true).unwrap().known).await
+}
+
+fn ids(v: &serde_json::Value) -> Vec<String> {
+    v["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+}
+
+// ---- the hook ------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_broker_that_serves_them_the_hook_registers_the_session_address_with_its_repo() {
+    let r = rig(NEW).await;
+    let banner = session_start(&r).await;
+    assert!(banner.contains(&format!("This session's address is `{SESSION}`")), "{banner}");
+    assert!(banner.contains(&format!("watch {SESSION} --member-of {REPO}")), "no member-of in the watch command: {banner}");
+    assert!(!banner.contains("--fallback"), "a session address has nothing to fall back from: {banner}");
+    assert!(banner.contains(&format!("send --from {SESSION}")), "the send line does not name the session address: {banner}");
+    assert!(banner.contains(&format!("ack {SESSION} <last-message-id>")), "{banner}");
+    assert!(banner.contains(&format!("remind {SESSION}")), "{banner}");
+    let rows = known(&r).await;
+    let row = rows.iter().find(|k| k.addr == SESSION).expect("the session address is not registered");
+    assert_eq!(row.repo, "thing", "register sent no repo");
+    assert!(!rows.iter().any(|k| k.addr == REPO), "the repo address was registered by a session: {rows:?}");
+}
+
+/// Below the gate, today's behaviour: the repo address, the old fallback, nothing about membership.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_an_older_broker_the_hook_keeps_the_repo_address_and_its_fallback() {
+    let r = rig(OLD).await;
+    let banner = session_start(&r).await;
+    assert!(banner.contains(&format!("This session's address is `{REPO}`")), "{banner}");
+    assert!(banner.contains(&format!("watch {REPO} --fallback {SESSION}")), "{banner}");
+    assert!(!banner.contains("--member-of"), "membership offered to a broker without the gate: {banner}");
+    let rows = known(&r).await;
+    assert!(rows.iter().any(|k| k.addr == REPO), "{rows:?}");
+    assert!(!rows.iter().any(|k| k.addr == SESSION), "a session address was registered below the gate: {rows:?}");
+}
+
+/// A pin is not a session address: it wins, it joins no repo mailbox, and nothing falls back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_session_keeps_its_pin_on_a_broker_that_serves_session_addresses() {
+    let r = rig(NEW).await;
+    let pins = r.home.join(".agent-msg-bus").join("pins");
+    std::fs::create_dir_all(&pins).unwrap();
+    std::fs::write(pins.join(SESSION_ID), "machine-a/thing.review").unwrap();
+    let banner = session_start(&r).await;
+    assert!(banner.contains("This session's address is `machine-a/thing.review`"), "{banner}");
+    assert!(!banner.contains("--member-of") && !banner.contains("--fallback"), "{banner}");
+    let rows = known(&r).await;
+    assert!(rows.iter().any(|k| k.addr == "machine-a/thing.review"), "{rows:?}");
+    assert!(!rows.iter().any(|k| k.addr == SESSION), "{rows:?}");
+}
+
+/// What is waiting is counted across both mailboxes, as `read --unread` shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_banner_counts_the_session_mailbox_and_the_repo_mailbox() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    send(&r, SESSION, "own").await;
+    send(&r, REPO, "shared").await;
+    let banner = session_start(&r).await;
+    assert!(banner.contains("2 messages are waiting"), "{banner}");
+}
+
+// ---- whoami --------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoami_json_names_the_session_address_the_repo_address_and_the_membership() {
+    let r = rig(NEW).await;
+    let v = json(&r, &["whoami", "--json"]).await;
+    assert_eq!(v["address"], SESSION, "{v}");
+    assert_eq!(v["session_address"], SESSION, "{v}");
+    assert_eq!(v["repo_address"], REPO, "{v}");
+    assert_eq!(v["member_of"], REPO, "{v}");
+    assert_eq!(v["fallback"], serde_json::Value::Null, "a session address has no fallback: {v}");
+    assert_eq!(v["inbox"], SESSION, "{v}");
+    assert_eq!(v["pinned"], false, "{v}");
+}
+
+/// Below the gate the session address IS the repo address, and the old fields mean what they did.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoami_json_below_the_gate_keeps_the_repo_address_and_the_fallback() {
+    let r = rig(OLD).await;
+    let v = json(&r, &["whoami", "--json"]).await;
+    assert_eq!(v["address"], REPO, "{v}");
+    assert_eq!(v["session_address"], REPO, "{v}");
+    assert_eq!(v["repo_address"], REPO, "{v}");
+    assert_eq!(v["member_of"], serde_json::Value::Null, "{v}");
+    assert_eq!(v["fallback"], SESSION, "{v}");
+}
+
+/// The text form says so too: someone reading it must not be left to guess which name they have.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoami_text_names_the_session_address_and_how_to_watch_it() {
+    let r = rig(NEW).await;
+    let (ok, out, _) = run(&r, &["whoami"]).await;
+    assert!(ok, "{out}");
+    assert!(out.contains(&format!("address : {SESSION}")), "{out}");
+    assert!(out.contains(&format!("watch {SESSION} --member-of {REPO}")), "{out}");
+}
+
+// ---- read and ack across both mailboxes ----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_unread_of_a_session_address_lists_both_mailboxes_oldest_first_each_naming_its_own() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    let a = send(&r, REPO, "first, shared").await;
+    let b = send(&r, SESSION, "second, own").await;
+    let c = send(&r, REPO, "third, shared").await;
+    let v = json(&r, &["read", SESSION, "--unread", "--json"]).await;
+    assert_eq!(v["addr"], SESSION);
+    assert_eq!(v["total"], 3, "{v}");
+    assert_eq!(ids(&v), [a, b, c], "not one list, oldest first: {v}");
+    let boxes: Vec<&str> = v["messages"].as_array().unwrap().iter().map(|m| m["mailbox"].as_str().unwrap()).collect();
+    assert_eq!(boxes, [REPO, SESSION, REPO], "each message must say which cursor acks it: {v}");
+
+    // `--limit` bounds the whole, and the total still counts what was not shown.
+    let v = json(&r, &["read", SESSION, "--unread", "--json", "--limit", "2"]).await;
+    assert_eq!((v["total"].clone(), v["messages"].as_array().unwrap().len()), (3.into(), 2), "{v}");
+}
+
+/// A read of one mailbox is exactly what it was: no `mailbox` field, no second mailbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_the_repo_address_or_asking_for_no_repo_reads_one_mailbox_with_the_old_fields() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    send(&r, REPO, "shared").await;
+    send(&r, SESSION, "own").await;
+    let repo = json(&r, &["read", REPO, "--unread", "--json"]).await;
+    assert_eq!(repo["total"], 1, "{repo}");
+    assert!(repo["messages"][0].get("mailbox").is_none(), "the repo address's JSON changed: {repo}");
+    let own = json(&r, &["read", SESSION, "--unread", "--json", "--no-repo"]).await;
+    assert_eq!(own["total"], 1, "{own}");
+    assert!(own["messages"][0].get("mailbox").is_none(), "{own}");
+}
+
+/// Below the gate a name of this shape is an ordinary mailbox, as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn below_the_gate_a_session_shaped_name_is_read_as_one_mailbox() {
+    let r = rig(OLD).await;
+    register_both(&r).await;
+    send(&r, REPO, "shared").await;
+    send(&r, SESSION, "own").await;
+    let v = json(&r, &["read", SESSION, "--unread", "--json"]).await;
+    assert_eq!(v["total"], 1, "{v}");
+    assert!(v["messages"][0].get("mailbox").is_none(), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_read_and_text_read_cover_both_mailboxes_too() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    send(&r, REPO, "shared one").await;
+    send(&r, SESSION, "own one").await;
+    let (ok, out, _) = run(&r, &["read", SESSION, "--unread"]).await;
+    assert!(ok, "{out}");
+    assert!(out.contains("shared one") && out.contains("own one"), "{out}");
+    assert!(out.contains(&format!("mailbox : {REPO}")) && out.contains(&format!("mailbox : {SESSION}")), "{out}");
+    let (ok, out, _) = run(&r, &["read", SESSION]).await;
+    assert!(ok, "{out}");
+    assert!(out.contains("shared one") && out.contains("own one"), "the stored log omits a mailbox: {out}");
+}
+
+async fn unread_in(r: &Rig, addr: &str) -> usize {
+    json(r, &["read", addr, "--unread", "--json", "--no-repo"]).await["total"].as_u64().unwrap() as usize
+}
+
+/// The shared cursor must not move past mail this session was never shown: acking up to a message in
+/// its own mailbox acks the repo mailbox only as far as the repo mail at or before that id.
+#[tokio::test(flavor = "multi_thread")]
+async fn ack_of_a_session_address_acks_each_mailbox_only_as_far_as_the_id_reaches() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    send(&r, REPO, "shared, before").await;
+    let own = send(&r, SESSION, "own").await;
+    let later = send(&r, REPO, "shared, after").await;
+
+    let (ok, out, err) = run(&r, &["ack", SESSION, &own]).await;
+    assert!(ok, "{out}{err}");
+    assert_eq!(unread_in(&r, SESSION).await, 0, "the session's own mailbox was not acked");
+    assert_eq!(unread_in(&r, REPO).await, 1, "the repo cursor moved past mail after the acked id");
+    assert!(out.contains(&format!("acked {SESSION} up to {own}")) && out.contains(&format!("acked {REPO} up to")), "{out}");
+
+    let (ok, out, err) = run(&r, &["ack", SESSION, &later]).await;
+    assert!(ok, "{out}{err}");
+    assert_eq!(unread_in(&r, REPO).await, 0);
+}
+
+/// With no repo mail at or before the id, the shared cursor is not touched at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn ack_leaves_the_repo_cursor_alone_when_no_repo_mail_is_that_old() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    let own = send(&r, SESSION, "own").await;
+    send(&r, REPO, "shared, after").await;
+    let (ok, out, _) = run(&r, &["ack", SESSION, &own]).await;
+    assert!(ok, "{out}");
+    assert!(!out.contains(&format!("acked {REPO} up to")), "the repo mailbox was acked: {out}");
+    assert_eq!(unread_in(&r, REPO).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ack_no_repo_and_ack_below_the_gate_touch_one_mailbox() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    send(&r, REPO, "shared").await;
+    let own = send(&r, SESSION, "own").await;
+    let (ok, _, _) = run(&r, &["ack", SESSION, &own, "--no-repo"]).await;
+    assert!(ok);
+    assert_eq!(unread_in(&r, REPO).await, 1, "--no-repo acked the repo mailbox");
+
+    let old = rig(OLD).await;
+    register_both(&old).await;
+    send(&old, REPO, "shared").await;
+    let own = send(&old, SESSION, "own").await;
+    let (ok, _, _) = run(&old, &["ack", SESSION, &own]).await;
+    assert!(ok);
+    assert_eq!(unread_in(&old, REPO).await, 1, "an ack below the gate reached the repo mailbox");
+}
+
+// ---- ack names who acked -------------------------------------------------------------------------
+
+type Sock = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn member(rig: &Rig, addr: &str) -> Sock {
+    let host = rig.base.strip_prefix("http://").unwrap();
+    let url = format!("ws://{host}/sub?addr={}&member_of={}&token={TOKEN}", urlencode(addr), urlencode(REPO));
+    tokio_tungstenite::connect_async(url).await.unwrap().0
+}
+
+async fn next_frame(sock: &mut Sock, within: Duration) -> Option<serde_json::Value> {
+    tokio::time::timeout(within, async {
+        while let Some(Ok(m)) = sock.next().await {
+            if let tungstenite::Message::Text(t) = m {
+                return serde_json::from_str(&t).ok();
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The CLI sends `by`, so the broker leaves the acker's own socket out of the cursor frame and sends
+/// it to the other member. Without `by` both would be told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_ack_names_the_acker_so_only_the_other_member_hears_the_cursor_move() {
+    let r = rig(NEW).await;
+    let mut mine = member(&r, SESSION).await;
+    let mut theirs = member(&r, OTHER).await;
+    let id = send(&r, REPO, "shared").await;
+    for s in [&mut mine, &mut theirs] {
+        assert_eq!(next_frame(s, WAIT).await.expect("repo mail not pushed")["id"], id.as_str());
+    }
+    let (ok, out, err) = run(&r, &["ack", SESSION, &id]).await;
+    assert!(ok, "{out}{err}");
+    let heard = next_frame(&mut theirs, WAIT).await.expect("the other member was not told");
+    assert_eq!((heard["frame"].as_str(), heard["mailbox"].as_str()), (Some("cursor"), Some(REPO)), "{heard}");
+    assert!(next_frame(&mut mine, Duration::from_millis(500)).await.is_none(), "the acker was told of its own ack");
+}
+
+// ---- watch ---------------------------------------------------------------------------------------
+
+/// `watch <session address>` reads the repo mailbox too, with no flag: the default for a derived
+/// session address. The relay is the real one, in front of the broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_of_a_session_address_reads_the_repo_mailbox_by_default() {
+    let r = rig(NEW).await;
+    let rstate = agent_msg_bus::relay::RelayState {
+        broker: Arc::new(r.base.clone()),
+        token: Arc::new(TOKEN.to_string()),
+        busy: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        tls: agent_msg_bus::tls::client_config(None).unwrap(),
+    };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(l, agent_msg_bus::relay::app(rstate)).await.unwrap() });
+    register_both(&r).await;
+    send(&r, REPO, "for the repo").await;
+
+    let mut c = command(&r);
+    c.args(["watch", SESSION, "--relay", &relay]).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = c.spawn().unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let found = blocking(move || {
+        let deadline = std::time::Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(l) if l.contains("for the repo") => return Ok(l),
+                Ok(l) => seen.push(l),
+                Err(_) => break,
+            }
+        }
+        Err(seen)
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let line = found.unwrap_or_else(|seen| panic!("no repo mail through `watch <session address>`: {seen:?}"));
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["mailbox"], REPO, "{v}");
+}

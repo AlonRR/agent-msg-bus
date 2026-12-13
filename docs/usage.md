@@ -247,24 +247,82 @@ old mail from new. It is now refused by the CLI and by the broker.
 An address is `<machine>/<repo>[.<role>]`. Wildcards are supported for matching (`machine-a/*`,
 `*/*.photos`).
 
-**Your address is the repo's, not your session's** — `machine-a/agent-msg-bus`, with no session id
-in it. That is what makes a mailbox outlive a session: mail queued while nobody was working in a
-repo is delivered to whoever picks it up next, rather than being stranded under a name that died
-with the session it was minted for.
+**From 0.5.0, a session's address is its own**: `<machine>/<repo>.<8 hex digits>`, the first eight
+characters of its Claude Code session id (for example `machine-a/agent-msg-bus.0123abcd`). The repo's
+shared mailbox, `machine-a/agent-msg-bus`, is still there and every session in the repo reads it too
+(see *Session addresses*, below). Two sessions starting together get different addresses, so there is
+no claim to race for and no 409: nothing falls back. Mail to the session address reaches that session
+alone, so one session's `ack` cannot empty the mail of another. Mail to the repo address is for
+"whoever works in this repo".
 
-Two **subscribed** sessions in one repo cannot share a mailbox, and that is settled **at the socket,
-not in the name**. The first session to subscribe gets the repo address; a second one is refused
-with a 409 and binds `<machine>/<repo>.<session-prefix>` instead, announcing on its first line that
-it did so and that mail sent to the repo address will not reach it. Nothing is guessed in advance.
+**Until the broker is 0.5.0, the address is the repo's and nothing below applies.** The client asks the
+broker's `/health` for its version and uses a session address only from 0.5.0: against an older
+broker (or one that cannot be asked) the session keeps the repo address, with the fallback described
+next, exactly as before. A session address on a broker that does not fan repo mail out would lose
+that mail without a word, so the client does not use one there.
 
-⚠️ **Sessions that do not subscribe are not separated.** No socket means no 409, so every such
-session in a repo reads the repo address, and they share one cursor: one session's `ack` empties the
-mailbox for the others. Give a session that works alongside others its own address, with a role.
+With the repo address (an older broker), two **subscribed** sessions in one repo cannot share a
+mailbox, and that is settled **at the socket, not in the name**. The first session to subscribe gets
+the repo address; a second one is refused with a 409 and binds `<machine>/<repo>.<session-prefix>`
+instead, announcing on its first line that it did so and that mail sent to the repo address will not
+reach it. Nothing is guessed in advance.
+
+⚠️ **On that older broker, sessions that do not subscribe are not separated.** No socket means no
+409, so every such session in a repo reads the repo address, and they share one cursor: one session's
+`ack` empties the mailbox for the others. Give a session that works alongside others its own address,
+with a role.
 
 The `.role` half is yours to use deliberately: `pin machine-a/agent-msg-bus.review` gives a session
 its own durable mailbox, separate from whoever else is in that repo. A **pinned** address is never
 swapped for a fallback — a pin is an explicit claim, so a collision on one is an error you should
 see rather than a quiet rename.
+
+### Session addresses (0.5.0)
+
+How a session's address is decided, in order:
+
+1. **A pin wins** (`pin`, or `AMB_ADDRESS` from a launcher). A pinned address is not a session
+   address: it is used as given, joins no repo mailbox, has no fallback, and never drains.
+2. **A broker at 0.5.0 or later, and a session id that starts with 8 hex digits**: the session address
+   `<repo>.<8 lower-case hex digits>`, a member of `<repo>`. This is exactly the shape the broker
+   drains. There is no fallback, because two sessions never derive the same one.
+3. **Anything else** (an older broker, one that did not answer, a session with no usable id): the repo
+   address, with the old fallback name for a second concurrent session.
+
+What a session at step 2 gets:
+
+- **The hook registers it with its repo**, and the banner hands it `watch <session address>
+  --member-of <repo address>`, and names the session address in `send --from`, `ack`, `remind` and
+  `job` lines. Use the session address in your footer (`bus: <session address>`), so replies come
+  back to this session and are filed in the repo if it is gone.
+- **`watch <session address>`** reads the repo mailbox too, with no flag. `--no-repo` reads the session
+  mailbox only. Through the relay, a subscription that asks for a repo mailbox is checked against
+  the broker's version: a broker below 0.5.0 gets a `{"_relay": "upstream_too_old"}` frame saying
+  why, and the relay retries until it is upgraded, rather than connecting without the repo mailbox.
+- **`read`, `read --unread` and `read --unread --json` of a session address cover both mailboxes**:
+  one list, oldest first, so acking up to the last id shown skips nothing. Each message says which
+  mailbox it is in (`mailbox :` in the text, `"mailbox"` in the JSON). `--limit` bounds the whole
+  list and `total` counts both. A message in both (a drained name resolves to the repo mailbox) is
+  listed once. `read <repo address>` and `--no-repo` read one mailbox and print what they always did.
+- **`ack <session address> <id>` acks each mailbox as far as the id reaches**: the session's own up to
+  `<id>`, and the repo's only up to the newest unread message in it at or before `<id>`, or not at
+  all if there is none. The repo cursor is shared, so it is never moved past mail this session was
+  not shown. `ack` names the acker (`by`, default the address given; `--by` overrides it), so the
+  other members hear the cursor move and the acker is not told of its own ack. `--no-repo` acks the
+  session mailbox only. To ack one mailbox by hand: `ack <that mailbox> <id> --by <session address>`.
+- **`whoami --json`** gains `repo_address` (the shared mailbox), `session_address` (what the session
+  reads and signs as; the same as `address`, so the repo address below the gate and a pin for a
+  pinned session) and `member_of` (what to give `watch --member-of`; `null` for a session that reads
+  only its own address). Every older field is unchanged, and `fallback` is `null` for a session
+  address.
+- **Waking for repo mail.** One message to the repo address is pushed to every live member, and the
+  broker marks exactly one member's frame `"wake": true`: the member that has been connected
+  longest. The others get the frame with no `wake` field, and a session's own mail and any replay
+  never carry it. A socket that is not a member (an older client on the repo address) sees the wire
+  it always did.
+
+A pinned role that happens to be eight hex digits has a session address's shape, and `read`, `ack`
+and `watch` would treat it as one; `--no-repo` says otherwise.
 
 ### Reading a repo mailbox as a member
 
@@ -345,9 +403,9 @@ not the parent.
   session must clear `AMB_ADDRESS` for each child it does not name, or that child takes the same
   address and shares its mailbox.
 
-`agent-msg-bus whoami` prints the address, the fallback if there is one, and — read from the relay
-rather than re-derived — the name actually **bound**. If those last two differ from the first, this
-session fell back and its peers need telling.
+`agent-msg-bus whoami` prints the address, the fallback if there is one (never for a session
+address), and — read from the relay rather than re-derived — the name actually **bound**. If those
+last two differ from the first, this session fell back and its peers need telling.
 
 `agent-msg-bus whoami --json` gives the same as one JSON object, for a program such as a status-line
 notifier. Read mail from its `inbox` field: the bound name when there is one, else the address.

@@ -1,10 +1,12 @@
 //! Membership through the relay and `watch` (docs/session-mailboxes.md, increment 1): the relay
 //! passes `member_of` upstream, and `watch --member-of` is how a session drives it.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::relay::RelayState;
-use agent_msg_bus::server::{app, AppState};
+use agent_msg_bus::server::AppState;
 use agent_msg_bus::store::Store;
 use futures_util::StreamExt;
 use std::collections::HashSet;
@@ -38,7 +40,9 @@ async fn start() -> Rig {
     };
     let bl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bport = bl.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(bl, app(state)).await.unwrap() });
+    // The relay checks its broker serves session addresses (docs/session-mailboxes.md, increment 3).
+    // This broker is the real one, behind a `/health` that reports the build that does.
+    tokio::spawn(async move { axum::serve(bl, common::app_reporting(state, "0.5.0")).await.unwrap() });
     let rstate = RelayState {
         broker: Arc::new(format!("http://127.0.0.1:{bport}")),
         token: Arc::new(TOKEN.to_string()),

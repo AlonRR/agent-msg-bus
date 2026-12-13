@@ -171,6 +171,18 @@ async fn whoami_json_names_the_address_to_read_and_whether_the_broker_knows_it()
     assert_eq!(before["bound"], serde_json::Value::Null, "{before}");
     assert_eq!(before["fallback"], format!("{addr}.0123abcd").as_str(), "{before}");
     assert_eq!(before["registered"], false, "{before}");
+    // The 0.5.0 fields. This broker's real build is below the gate, so the session address is the
+    // repo address and the session reads one mailbox: the old fields above are as they were.
+    assert_eq!(before["repo_address"], addr.as_str(), "{before}");
+    assert_eq!(before["session_address"], addr.as_str(), "{before}");
+    assert_eq!(before["member_of"], serde_json::Value::Null, "{before}");
+    let mut keys: Vec<&str> = before.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["address", "bound", "broker", "fallback", "inbox", "member_of", "pinned", "registered", "relay", "repo_address", "session_address"],
+        "a field a program reads was dropped or renamed: {before}"
+    );
 
     let c = Client::new(&b.base, TOKEN);
     let a = addr.clone();

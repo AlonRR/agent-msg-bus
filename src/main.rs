@@ -209,7 +209,21 @@ enum Cmd {
         cancel: Option<String>,
     },
     /// Confirm messages up to and including this id have been handled.
-    Ack { addr: String, up_to_id: String },
+    ///
+    /// For a session address (`<repo>.<8 hex digits>`) on a broker that serves them, this covers both
+    /// mailboxes: the session's own up to the id, and the repo's shared one up to the newest unread
+    /// message there at or before the id (never further, since its cursor is shared). `--by` is
+    /// the acking session, default ADDR, which the broker records on a drained copy it passes.
+    Ack {
+        addr: String,
+        up_to_id: String,
+        /// The acking session's own address, when it is not ADDR.
+        #[arg(long)]
+        by: Option<String>,
+        /// Ack only ADDR's mailbox, even though its name has a session address's shape.
+        #[arg(long)]
+        no_repo: bool,
+    },
     /// Who is on the bus (addresses that have actually joined).
     Peers {
         /// Include provisional addresses: rows nothing has registered, mostly left by older brokers.
@@ -293,6 +307,11 @@ enum Cmd {
         drained: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Read only ADDR's mailbox, even though its name has a session address's shape. Without it,
+        /// a session address on a broker that serves them (0.5.0 or later) is read together with its
+        /// repo mailbox: oldest first, each message naming the mailbox it is in.
+        #[arg(long)]
+        no_repo: bool,
     },
     /// Forget registrations with no live socket that have not been seen for a while.
     ///
@@ -324,7 +343,9 @@ enum Cmd {
     Whoami {
         /// One JSON object for a program to read: address, pinned, fallback, bound, inbox (the
         /// address whose mail is this session's), registered (null when the broker cannot say),
-        /// broker and relay.
+        /// broker and relay; and repo_address (the shared mailbox), session_address (what this
+        /// session reads and signs as: the same as address) and member_of (the repo mailbox to pass
+        /// to `watch --member-of`, null when this session reads only its own address).
         #[arg(long)]
         json: bool,
     },
@@ -416,6 +437,10 @@ enum Cmd {
         /// membership; an older one ignores it and only ADDR's mail arrives.
         #[arg(long, conflicts_with = "pending")]
         member_of: Option<String>,
+        /// Do not read the repo mailbox, even though ADDR has a session address's shape. Without
+        /// this, such an ADDR is watched as a member of its repo mailbox.
+        #[arg(long, conflicts_with_all = ["pending", "member_of"])]
+        no_repo: bool,
     },
     /// Run a command and report on it to a session as bus mail: when it ends, and when it prints
     /// a line you asked about.
@@ -705,11 +730,17 @@ fn main() {
             let (url, token, ca_file) = resolve_conn(&cli);
             watch_pending(&url, &token, &ca_file, machine.as_deref(), kinds)
         }
-        Cmd::Watch { ref addr, ref relay, ref fallback, ref member_of, .. } => {
+        Cmd::Watch { ref addr, ref relay, ref fallback, ref member_of, no_repo, .. } => {
             let relay = relay.clone().or_else(|| {
                 agent_msg_bus::hook::load_config().map(|c| c.relay)
             }).unwrap_or_else(|| "127.0.0.1:9451".to_string());
-            watch(&relay, addr.as_deref().unwrap_or_default(), fallback.clone(), member_of.clone())
+            let addr = addr.as_deref().unwrap_or_default();
+            // A session address is watched as a member of its repo mailbox unless told not to. The
+            // relay checks the broker serves it, and says so on the stream when it does not.
+            let member_of = member_of.clone().or_else(|| {
+                if no_repo { None } else { agent_msg_bus::hook::repo_of_session_address(addr) }
+            });
+            watch(&relay, addr, fallback.clone(), member_of)
         }
         Cmd::Whoami { json } => whoami(&cli, json),
         Cmd::Job { cmd: JobCmd::Run { ref to, ref from, ref name, ref pattern, ref every, tail, ref command } } => {
@@ -950,6 +981,11 @@ fn status_line(v: &serde_json::Value, json: bool) -> String {
 
 /// One stored message, in the layout `read` has always printed.
 fn print_message(m: &agent_msg_bus::store::Message) {
+    print_message_in(m, None)
+}
+
+/// `print_message`, naming the mailbox the message is in when a read covered two.
+fn print_message_in(m: &agent_msg_bus::store::Message, mailbox: Option<&str>) {
     println!("{}", "=".repeat(76));
     println!("id      : {}", m.id);
     match &m.signed_by {
@@ -959,6 +995,9 @@ fn print_message(m: &agent_msg_bus::store::Message) {
         None => println!("from    : {}  ->  {}   [{}]", m.from, m.to, m.kind),
     }
     println!("ts      : {}", m.ts);
+    if let Some(mb) = mailbox {
+        println!("mailbox : {mb}");
+    }
     if let Some(old) = &m.replaces {
         println!("note    : replaces {old}");
     }
@@ -990,13 +1029,21 @@ fn whoami(cli: &Cli, json: bool) {
     };
     let session = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
     let cwd = std::env::current_dir().unwrap_or_default().to_string_lossy().to_string();
-    let addr = agent_msg_bus::hook::derive_address(&cfg.machine, &cwd);
-    let pinned = agent_msg_bus::hook::pinned_address().is_some();
-    let fallback = if pinned || session.is_empty() {
-        None
-    } else {
-        Some(agent_msg_bus::hook::fallback_address(&cfg.machine, &cwd, &session))
-    };
+    // The identity depends on the broker: a session address only when it serves them (the gate).
+    // Asked here with the RESOLVED connection, as for the registration check below, so `--url` is
+    // honoured. A broker that cannot be asked is not an open gate: the repo address, as before.
+    let (url, token, ca_file) = resolve_conn(cli);
+    let client = cli_client(&url, &token, &ca_file);
+    let gate = client.session_gate();
+    let identity = agent_msg_bus::hook::derive_identity(
+        &cfg.machine,
+        &cwd,
+        &session,
+        gate == agent_msg_bus::hook::Gate::Open,
+    );
+    let addr = identity.address.clone();
+    let pinned = identity.pinned;
+    let fallback = identity.fallback.clone();
 
     // Which name is ACTUALLY bound, asked of the relay rather than re-derived. Deriving it twice
     // only ever reproduces the same guess: if this session fell back to the disambiguated name
@@ -1025,10 +1072,7 @@ fn whoami(cli: &Cli, json: bool) {
     // `peers` reports it live, and nothing is ever sent there because nobody knows the address.
     // Use the RESOLVED connection, not cfg directly - otherwise --url is silently ignored here
     // while working everywhere else, which is its own small version of this bug.
-    let (url, token, ca_file) = resolve_conn(cli);
-    let peers = cli_client(&url, &token, &ca_file)
-        .peers(true)
-        .map_err(|e| e.to_string());
+    let peers = client.peers(true).map_err(|e| e.to_string());
     let status = agent_msg_bus::identity::classify(&addr, &peers);
 
     if json {
@@ -1050,12 +1094,31 @@ fn whoami(cli: &Cli, json: bool) {
             "registered": registered,
             "broker": url,
             "relay": cfg.relay,
+            // The shared mailbox, and what this session is within it. `session_address` is what it
+            // reads and signs as, which is `address`: the repo address on a broker that does not
+            // serve session addresses, a pin for a pinned session. `member_of` is what to hand to
+            // `watch --member-of`: null for a session that reads only its own address.
+            "repo_address": identity.repo_address,
+            "session_address": addr,
+            "member_of": identity.member_of,
         });
         println!("{v}");
         return;
     }
 
-    println!("address : {addr}{}", if pinned { "   (pinned)" } else { "   (from the repo)" });
+    let origin = if pinned {
+        "   (pinned)".to_string()
+    } else if let Some(m) = &identity.member_of {
+        format!("   (this session's; the repo's shared mailbox {m} is read too)")
+    } else {
+        "   (from the repo)".to_string()
+    };
+    println!("address : {addr}{origin}");
+    if let agent_msg_bus::hook::Gate::Closed(why) = &gate {
+        if !pinned && agent_msg_bus::hook::session_suffix(&session).is_some() {
+            println!("sessions: not used: the broker {why}, so this session keeps the repo address");
+        }
+    }
     if let Some(f) = &fallback {
         println!("fallback: {f}   (used only if another live session already holds the address)");
     }
@@ -1066,9 +1129,10 @@ fn whoami(cli: &Cli, json: bool) {
     }
     println!("broker  : {url}");
     println!("relay   : {}", cfg.relay);
-    let watch_cmd = match &fallback {
-        Some(f) => format!("agent-msg-bus watch {addr} --fallback {f}"),
-        None => format!("agent-msg-bus watch {addr}"),
+    let watch_cmd = match (&fallback, &identity.member_of) {
+        (_, Some(m)) => format!("agent-msg-bus watch {addr} --member-of {m}"),
+        (Some(f), None) => format!("agent-msg-bus watch {addr} --fallback {f}"),
+        (None, None) => format!("agent-msg-bus watch {addr}"),
     };
     // The recommendation is derived from the SAME status as the warning below, so the two cannot
     // contradict each other. They used to be independent: this line was printed unconditionally and
@@ -1347,6 +1411,18 @@ fn interval_secs(s: &str) -> u64 {
     }
 }
 
+/// The repo mailbox a command on `addr` should cover as well, if any: `addr` has a session
+/// address's shape, the caller did not say `--no-repo`, and the broker serves session addresses.
+/// Everything else (a repo address, a pin, an older or unreachable broker) is `None`, and the
+/// command does what it always did. Only a session-shaped name asks the broker its version.
+fn covered_repo(c: &Client, addr: &str, no_repo: bool) -> Option<String> {
+    if no_repo {
+        return None;
+    }
+    let repo = agent_msg_bus::hook::repo_of_session_address(addr)?;
+    (c.session_gate() == agent_msg_bus::hook::Gate::Open).then_some(repo)
+}
+
 fn run_client(cli: &Cli) {
     let (url, token, ca_file) = resolve_conn(cli);
     let mut c = cli_client(&url, &token, &ca_file);
@@ -1445,30 +1521,65 @@ fn run_client(cli: &Cli) {
                     .map_err(Into::into)
             }
         }
-        Cmd::Ack { addr, up_to_id } => {
-            c.ack(addr, up_to_id).map(|_| println!("acked {addr} up to {up_to_id}")).map_err(Into::into)
+        Cmd::Ack { addr, up_to_id, by, no_repo } => {
+            let by = by.as_deref().unwrap_or(addr);
+            match covered_repo(&c, addr, *no_repo) {
+                Some(repo) => c
+                    .ack_covering(addr, &repo, up_to_id, by)
+                    .map(|done| {
+                        for (mailbox, id) in done {
+                            println!("acked {mailbox} up to {id}");
+                        }
+                    })
+                    .map_err(Into::into),
+                None => c
+                    .ack_by(addr, up_to_id, Some(by))
+                    .map(|_| println!("acked {addr} up to {up_to_id}"))
+                    .map_err(Into::into),
+            }
         }
         // Refused before the request goes out, so the caller is corrected rather than handed the
         // whole history in the shape of a filtered read.
-        Cmd::Read { addr, unread: true, json: true, limit, .. } => c
-            .read_unread(addr, *limit)
-            .map(|(msgs, total)| {
-                println!("{}", serde_json::json!({"addr": addr, "total": total, "messages": msgs}));
-            })
-            .map_err(Into::into),
-        Cmd::Read { addr, unread: true, limit, .. } => c
-            .read_unread(addr, *limit)
-            .map(|(msgs, total)| {
+        Cmd::Read { addr, unread: true, json: true, limit, no_repo, .. } => {
+            match covered_repo(&c, addr, *no_repo) {
+                // Covering both: each message also says which mailbox it is in, so a program can ack
+                // the right cursor. A read of one mailbox keeps the fields it always had.
+                Some(repo) => c.read_unread_covering(addr, &repo, *limit).map(|(msgs, total)| {
+                    let msgs: Vec<serde_json::Value> = msgs
+                        .into_iter()
+                        .map(|(m, mailbox)| {
+                            let mut v = serde_json::to_value(m).unwrap_or_default();
+                            v["mailbox"] = mailbox.into();
+                            v
+                        })
+                        .collect();
+                    println!("{}", serde_json::json!({"addr": addr, "total": total, "messages": msgs}));
+                }),
+                None => c.read_unread(addr, *limit).map(|(msgs, total)| {
+                    println!("{}", serde_json::json!({"addr": addr, "total": total, "messages": msgs}));
+                }),
+            }
+            .map_err(Into::into)
+        }
+        Cmd::Read { addr, unread: true, limit, no_repo, .. } => {
+            let covered = covered_repo(&c, addr, *no_repo);
+            let got = match &covered {
+                Some(repo) => c.read_unread_covering(addr, repo, *limit),
+                None => c.read_unread(addr, *limit).map(|(msgs, total)| {
+                    (msgs.into_iter().map(|m| (m, addr.clone())).collect(), total)
+                }),
+            };
+            got.map(|(msgs, total)| {
                 // "Nothing shown" is not "nothing waiting": `--limit 0` shows nothing whatever waits.
                 if msgs.is_empty() && total > 0 {
                     println!("{total} unread for {addr}, none shown (--limit {limit})");
                 } else if msgs.is_empty() {
                     println!("nothing unread for {addr}");
                 }
-                let last = msgs.last().map(|m| m.id.clone());
+                let last = msgs.last().map(|(m, _)| m.id.clone());
                 let shown = msgs.len();
-                for m in msgs {
-                    print_message(&m);
+                for (m, mailbox) in msgs {
+                    print_message_in(&m, covered.is_some().then_some(mailbox.as_str()));
                 }
                 if let Some(last) = last {
                     println!("{}", "=".repeat(76));
@@ -1480,7 +1591,8 @@ fn run_client(cli: &Cli) {
                     println!("  agent-msg-bus ack {addr} {last}");
                 }
             })
-            .map_err(Into::into),
+            .map_err(Into::into)
+        }
         Cmd::Read { addr, drained: true, limit, .. } => c
             .read_drained(addr, *limit)
             .map(|msgs| {
@@ -1492,20 +1604,27 @@ fn run_client(cli: &Cli) {
                 }
             })
             .map_err(Into::into),
-        Cmd::Read { addr, since, limit, .. } => {
+        Cmd::Read { addr, since, limit, no_repo, .. } => {
             match since.as_deref().and_then(agent_msg_bus::store::since_refusal) {
                 Some(why) => Err(why.into()),
-                None => c
-                    .read(addr, since.as_deref(), *limit)
-                    .map(|msgs| {
+                None => {
+                    let covered = covered_repo(&c, addr, *no_repo);
+                    let got = match &covered {
+                        Some(repo) => c.read_covering(addr, repo, since.as_deref(), *limit),
+                        None => c
+                            .read(addr, since.as_deref(), *limit)
+                            .map(|ms| ms.into_iter().map(|m| (m, addr.clone())).collect()),
+                    };
+                    got.map(|msgs| {
                         if msgs.is_empty() {
                             println!("no stored messages for {addr}");
                         }
-                        for m in msgs {
-                            print_message(&m);
+                        for (m, mailbox) in msgs {
+                            print_message_in(&m, covered.is_some().then_some(mailbox.as_str()));
                         }
                     })
-                    .map_err(Into::into),
+                    .map_err(Into::into)
+                }
             }
         }
         Cmd::Prune { days, provisional_hours, yes } => c

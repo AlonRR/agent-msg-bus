@@ -22,6 +22,41 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Address derivation (the 0.5.0 change)
+
+This is the change that makes the next release **0.5.0**: a session's address is derived differently.
+It is not released yet (the version in `Cargo.toml` is still 0.4.x), so nothing here takes effect
+against a real broker until the release commit moves the version and the broker is upgraded.
+
+- **Session addresses** (design: `docs/session-mailboxes.md`, increment 3). The SessionStart hook and
+  `whoami` derive `<machine>/<repo>.<8 lower-case hex>` from the Claude Code session id, a member of
+  the repo address `<machine>/<repo>`, exactly the shape the broker drains. A pin (`pin`,
+  `AMB_ADDRESS`) still wins and is not a session address. The old repo-address-first-then-fallback
+  logic stays for a repo address only, and a session address has no fallback: two sessions never
+  derive the same one. A session id that is not 8 hex digits, an older broker and an unreachable one
+  all keep the repo address, as before.
+- **Version gate.** Session addresses are used only when the broker's `/health` reports 0.5.0 or later
+  (`hook::SESSION_ADDRESS_MIN_BROKER`). Below it, or unanswered, behaviour is exactly today's. The
+  relay asks its upstream the same before connecting a subscription with `member_of`, and below the
+  gate sends `{"_relay": "upstream_too_old"}` and retries instead of connecting without the repo
+  mailbox.
+- `register` sends the repo name, which the hook sent empty.
+- `watch <session address>` is a member of its repo mailbox by default (`--no-repo` to opt out).
+- `read`, `read --unread` and `--json` of a session address cover the session's mailbox and the
+  repo's, oldest first, each message naming its `mailbox`; `total` counts both. `ack` of a session
+  address acks each mailbox as far as the id reaches and never moves the shared repo cursor past mail
+  not shown; `ack` sends `by` (`--by` to override). `--no-repo` on `read`, `ack` and `watch` reads or
+  acks the one mailbox.
+- `whoami --json` gains `repo_address`, `session_address` and `member_of`; every field it had is
+  unchanged (`tests/json_output.rs` pins the set).
+- **One member wakes for repo mail** (D69 (c)). A message to a repo mailbox is still pushed to every
+  live member, and the broker marks exactly one member's frame `"wake": true`: the member connected
+  longest (the lowest connection id). Other frames carry no `wake` field; a session's own mail, a
+  replay and a non-member's frame never do.
+- Tests: `tests/token_binding.rs` gains the missing check that a token for one machine cannot join
+  another machine's repo mailbox with `member_of` (it passed as written; removing the `bind` of
+  `member_of` fails it).
+
 ### Added
 
 - **Repo-mailbox membership** (design: `docs/session-mailboxes.md`, increment 1). `/sub` takes

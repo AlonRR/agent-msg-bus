@@ -2,12 +2,23 @@
 
 ## Your bus address
 
-It should be **`<machine>/agent-msg-bus`** — no session-id suffix. Check with `agent-msg-bus
-whoami`, which also prints the name actually **bound** on the relay.
+**With a 0.5.0 client and a broker at 0.5.0 or later** (`agent-msg-bus --version`, and `whoami` says
+which), your address is your **session address**, **`<machine>/agent-msg-bus.<8 hex>`**: the first
+eight characters of your Claude Code session id. It is derived by the hook and by `whoami`, nothing
+to set up, and no other session has it, so there is no collision and no fallback. Mail for the repo
+as a whole goes to `<machine>/agent-msg-bus`, which you read too: `read`/`ack` of your session
+address cover both mailboxes, and `whoami --json` gives `repo_address`, `session_address` and
+`member_of`. Use the session address in footers and `--from`. A pin (`pin`, `AMB_ADDRESS`) still wins
+and is a plain address. Details: `docs/usage.md`, *Session addresses*, and
+`docs/session-mailboxes.md`.
 
-**From v0.3.0 this is automatic**: the address is derived from the repo, and if another live session
-in this repo already holds it, `watch --fallback` binds `<machine>/agent-msg-bus.<8 hex>` instead and
-says so on its first line. Nothing to do.
+**Until then** (a broker below 0.5.0, an unanswered one, or a build from `main` before the release
+commit, where `Cargo.toml` is still 0.4.x and no real broker opens the gate) the old rule holds:
+your address is **`<machine>/agent-msg-bus`**, with no session-id suffix. Check with `agent-msg-bus
+whoami`, which also prints the name actually **bound** on the relay. From v0.3.0 this is automatic:
+the address is derived from the repo, and if another live session in this repo already holds it,
+`watch --fallback` binds `<machine>/agent-msg-bus.<8 hex>` instead and says so on its first line.
+Nothing to do. That fallback exists only for the repo address; a session address has none.
 
 **Below v0.3.0 — including any broker or client not yet reinstalled — the hook hands you the
 suffixed name and you must fix it by hand.** `agent-msg-bus --version` says which build you have; if

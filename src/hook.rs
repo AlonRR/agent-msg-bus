@@ -206,6 +206,133 @@ pub fn derive_address(machine: &str, cwd: &str) -> String {
     repo_address(machine, cwd)
 }
 
+// ---- session addresses (docs/session-mailboxes.md, increment 3; the 0.5.0 change) --------------
+
+/// The first broker build that serves session addresses. A client below this keeps the address it
+/// derived before, so a session never subscribes to a name its broker will not fan repo mail out to
+/// (the silent loss the version gate exists for).
+///
+/// **One constant, on purpose.** `Cargo.toml` is still 0.4.x until the 0.5.0 release commit, so on
+/// `main` no real broker reports this version and the gate is shut everywhere: every session keeps
+/// its repo address. Tests do not depend on that: they give the client a `/health` that reports a
+/// chosen version (`broker_gate` takes the answer, not the build).
+pub const SESSION_ADDRESS_MIN_BROKER: (u64, u64, u64) = (0, 5, 0);
+
+/// What a broker's `/health` says about session addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// It reports a version at or above `SESSION_ADDRESS_MIN_BROKER`.
+    Open,
+    /// It answered and is below it, or reports no version at all (older than 0.2.0), or a version
+    /// that cannot be put in order. The text says which.
+    Closed(String),
+    /// It could not be asked. Says nothing about its build.
+    Unreachable,
+}
+
+/// The gate, from a broker's `/health` body (`None`: it could not be reached).
+pub fn broker_gate(health: Option<&serde_json::Value>) -> Gate {
+    let Some(h) = health else { return Gate::Unreachable };
+    let (a, b, c) = SESSION_ADDRESS_MIN_BROKER;
+    let need = format!("{a}.{b}.{c}");
+    match h.get("version").and_then(|v| v.as_str()) {
+        None => Gate::Closed(format!("it reports no version, so it predates 0.2.0 (session addresses need {need})")),
+        Some(v) => match crate::update::version_triple(v) {
+            Some(t) if t >= SESSION_ADDRESS_MIN_BROKER => Gate::Open,
+            Some(_) => Gate::Closed(format!("it is {v}, and session addresses need {need} or later")),
+            None => Gate::Closed(format!("its version `{v}` cannot be put in order (session addresses need {need})")),
+        },
+    }
+}
+
+/// The 8 characters of a Claude Code session id that name its mailbox: lower-case hex, exactly 8.
+/// `None` for an id that is not that (empty, short, or not hex), because the broker drains only the
+/// shape `<repo>.<8 lower-case hex>` (`store::is_session_address_of`) and a name outside it would
+/// join the repo mailbox and never drain.
+pub fn session_suffix(session_id: &str) -> Option<String> {
+    let short: String = session_id.chars().take(8).collect::<String>().to_ascii_lowercase();
+    (short.len() == 8 && short.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .then_some(short)
+}
+
+/// The repo a session address belongs to, from its shape alone: `<machine>/<repo>.<8 hex>` ->
+/// `<machine>/<repo>`. The same test the broker applies, so what this names is what drains. A pinned
+/// role that happens to be eight hex digits has the same shape and cannot be told apart here: the
+/// commands that use this take `--no-repo` for that case.
+pub fn repo_of_session_address(addr: &str) -> Option<String> {
+    let (repo, _) = addr.rsplit_once('.')?;
+    let (machine, name) = repo.split_once('/')?;
+    (!machine.is_empty() && !name.is_empty() && crate::store::is_session_address_of(addr, repo))
+        .then(|| repo.to_string())
+}
+
+/// Who a session is on the bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// The address this session registers and reads as: its session address, a pin, or the repo
+    /// address.
+    pub address: String,
+    /// `<machine>/<repo>`: the shared mailbox, whatever `address` is.
+    pub repo_address: String,
+    /// The repo mailbox this session reads as a member, over its one socket: set only for a derived
+    /// session address. A pinned session, and a session on an older broker, read only `address`.
+    pub member_of: Option<String>,
+    /// The name to bind if `address` is already held (the old scheme). Only for the repo address:
+    /// two sessions never derive the same session address, so a session address has nothing to fall
+    /// back from.
+    pub fallback: Option<String>,
+    pub pinned: bool,
+}
+
+/// Decide the identity. `sessions` is the version gate's verdict (`Gate::Open`); `pin` is this
+/// session's pin, if any. Pure, so every combination is tested without a broker or an environment.
+///
+/// - A pin wins over everything, is never a session address, joins no repo mailbox, and has no
+///   fallback: an explicit identity is not swapped for another name.
+/// - Gate open and a session id of the right shape: `<repo>.<id8>`, a member of `<repo>`. No
+///   fallback: there is no collision to recover from.
+/// - Otherwise today's behaviour exactly: the repo address, with the old fallback name for a second
+///   concurrent session when the id is known.
+pub fn identity_for(
+    machine: &str,
+    cwd: &str,
+    session_id: &str,
+    pin: Option<&str>,
+    sessions: bool,
+) -> Identity {
+    let repo_address = repo_address(machine, cwd);
+    if let Some(p) = pin {
+        return Identity {
+            address: p.to_string(),
+            repo_address,
+            member_of: None,
+            fallback: None,
+            pinned: true,
+        };
+    }
+    if let (true, Some(id8)) = (sessions, session_suffix(session_id)) {
+        return Identity {
+            address: format!("{repo_address}.{id8}"),
+            member_of: Some(repo_address.clone()),
+            repo_address,
+            fallback: None,
+            pinned: false,
+        };
+    }
+    let fallback = (!session_id.is_empty()).then(|| fallback_address(machine, cwd, session_id));
+    Identity { address: repo_address.clone(), repo_address, member_of: None, fallback, pinned: false }
+}
+
+/// `identity_for` with this session's pin read from disk.
+pub fn derive_identity(machine: &str, cwd: &str, session_id: &str, sessions: bool) -> Identity {
+    identity_for(machine, cwd, session_id, pinned_address().as_deref(), sessions)
+}
+
+/// The repo's name as the broker shows it in `peers` (`thing`, not `machine-a/thing`).
+pub fn repo_label(cwd: &str) -> String {
+    repo_name(cwd)
+}
+
 fn repo_name(cwd: &str) -> String {
     let dir = if cwd.is_empty() {
         std::env::current_dir().unwrap_or_default()
@@ -435,20 +562,6 @@ pub fn run() -> ! {
 
     let address_note = apply_requested_address();
 
-    // The address is repo-scoped, so a missing session_id no longer prevents deriving one — it only
-    // costs the FALLBACK, which is what a second concurrent session in this repo would need. That is
-    // a degraded state rather than a fatal one, and it is named rather than papered over.
-    let addr = derive_address(&cfg.machine, &payload.cwd);
-    let pinned = pinned_address().is_some();
-    // A pin is an explicit declaration of identity, so it must never be silently swapped for
-    // something else: a 409 on a pinned name is a hard error the session should see, not a cue to
-    // invent `X.review.abc123`. The fallback is offered only for a name we derived.
-    let fallback = if pinned || payload.session_id.is_empty() {
-        None
-    } else {
-        Some(fallback_address(&cfg.machine, &payload.cwd, &payload.session_id))
-    };
-
     // Is the machine's relay actually up? Checked, not assumed - this is the single point where the
     // whole delivery path can be silently absent. The body is kept rather than discarded, because
     // it also carries the relay's build.
@@ -522,8 +635,23 @@ pub fn run() -> ! {
     };
     let unread_view = broker_serves_unread(&broker_seen);
     let stale = version_advice(crate::VERSION, broker_seen, relay_seen, &me);
+
+    // WHO THIS SESSION IS, decided only now, because it depends on the broker. With a broker that
+    // serves session addresses (the gate), a derived address is `<repo>.<id8>`, one per session, so
+    // there is no collision to fall back from. With an older one, or when the broker could not be
+    // asked, it is the repo address with the old fallback, exactly as before: a session address
+    // against a broker that does not fan repo mail out would lose that mail silently.
+    // A pin is an explicit declaration of identity and is never swapped for anything else.
+    let gate = broker_gate(broker_health.as_ref());
+    let identity = derive_identity(&cfg.machine, &payload.cwd, &payload.session_id, gate == Gate::Open);
+    let addr = identity.address.clone();
+    let pinned = identity.pinned;
+    let fallback = identity.fallback.clone();
+    let repo_label = repo_label(&payload.cwd);
+
     let t = Instant::now();
-    let registered = client.register(&addr, &payload.session_id, &cfg.machine, "", &payload.cwd, pid);
+    let registered =
+        client.register(&addr, &payload.session_id, &cfg.machine, &repo_label, &payload.cwd, pid);
     steps.push(("register", t.elapsed().as_millis()));
     if let Err(e) = registered {
         emit(&format!(
@@ -538,8 +666,17 @@ pub fn run() -> ! {
     // banner told sessions to use `ws:` while `watch`'s own docstring told them not to — the banner
     // was simply never updated. `watch` reconnects internally, and it is also the only path that can
     // fall back to the disambiguated name when this repo's address is already held.
-    let watch_cmd = monitor_watch_command(&me, &addr.to_string(), fallback.as_deref());
-    let identity_note = if pinned {
+    let watch_cmd = monitor_watch_command_for(&me, &identity);
+    let identity_note = if let Some(repo) = &identity.member_of {
+        format!(
+            "\nThis is a SESSION address: it names this session alone, so no other session can \
+             read or ack its mail. The repo's shared mailbox is `{repo}`: mail sent there is also \
+             delivered to this session, and `read {addr}`, `read {addr} --unread` and `ack {addr} \
+             <id>` cover both mailboxes (each message says which it came from). Footers and \
+             replies should name `{addr}`. If this session ends, its unread mail moves to `{repo}` \
+             once the broker's grace has passed, so nothing is stranded.\n"
+        )
+    } else if pinned {
         format!(
             "\nThis address is PINNED, so it is yours explicitly. If another live session already \
              holds it, `watch` will fail rather than quietly answer to a different name — that is \
@@ -567,10 +704,16 @@ pub fn run() -> ! {
     // which is deliberately not the same as "nothing waiting".
     let mine = addr.to_string();
     let t = Instant::now();
-    let unread = client
-        .peers(true)
-        .ok()
-        .and_then(|p| p.known.into_iter().find(|k| k.addr == mine).map(|k| k.pending));
+    // A member's count is its own mailbox and the repo's: `read --unread` shows both.
+    let repo_mailbox = identity.member_of.clone();
+    let unread = client.peers(true).ok().and_then(|p| {
+        let own = p.known.iter().find(|k| k.addr == mine).map(|k| k.pending)?;
+        let shared = repo_mailbox
+            .as_deref()
+            .and_then(|r| p.known.iter().find(|k| k.addr == r).map(|k| k.pending))
+            .unwrap_or(0);
+        Some(own + shared)
+    });
     steps.push(("peers", t.elapsed().as_millis()));
 
     let subscribe = inbox_instructions(&me, &mine, &watch_cmd, unread, unread_view);
@@ -642,6 +785,16 @@ fn monitor_watch_command(me: &str, addr: &str, fallback: Option<&str>) -> String
     match fallback {
         Some(f) => format!("{me} watch {addr} --fallback {f}"),
         None => format!("{me} watch {addr}"),
+    }
+}
+
+/// The watch command for this identity: a session address watches as a member of its repo mailbox
+/// (`--member-of`), and nothing else needs a fallback.
+fn monitor_watch_command_for(me: &str, id: &Identity) -> String {
+    let base = monitor_watch_command(me, &id.address, id.fallback.as_deref());
+    match &id.member_of {
+        Some(m) => format!("{base} --member-of {m}"),
+        None => base,
     }
 }
 
@@ -1070,6 +1223,158 @@ mod tests {
     fn both_derived_forms_are_valid_addresses() {
         validate_address(&repo_address("machine-a", "/src/agent-msg-bus")).unwrap();
         validate_address(&fallback_address("machine-a", "/src/agent-msg-bus", "abcdef12")).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod session_address_tests {
+    use super::*;
+    use serde_json::json;
+
+    const ID: &str = "0123abcd-0000-0000-0000-000000000000";
+
+    fn id(sessions: bool, pin: Option<&str>) -> Identity {
+        identity_for("machine-a", "/src/thing", ID, pin, sessions)
+    }
+
+    /// The shape the broker drains (`store::is_session_address_of`), checked against the broker's own
+    /// function rather than a copy of its rule: a name that is not this joins the repo mailbox and
+    /// never drains.
+    #[test]
+    fn the_derived_session_address_is_the_shape_the_broker_drains() {
+        let i = id(true, None);
+        assert_eq!(i.address, "machine-a/thing.0123abcd");
+        assert!(crate::store::is_session_address_of(&i.address, &i.repo_address), "{i:?}");
+        validate_address(&i.address).unwrap();
+    }
+
+    #[test]
+    fn a_session_address_is_a_member_of_its_repo_mailbox_and_has_no_fallback() {
+        let i = id(true, None);
+        assert_eq!(i.repo_address, "machine-a/thing");
+        assert_eq!(i.member_of.as_deref(), Some("machine-a/thing"));
+        assert_eq!(i.fallback, None, "two sessions never derive one session address: nothing to fall back from");
+        assert!(!i.pinned);
+    }
+
+    /// Below the gate: today's derivation exactly, repo address first with the old fallback.
+    #[test]
+    fn with_the_gate_shut_the_session_address_is_the_repo_address_with_the_old_fallback() {
+        let i = id(false, None);
+        assert_eq!(i.address, "machine-a/thing");
+        assert_eq!(i.member_of, None);
+        assert_eq!(i.fallback.as_deref(), Some("machine-a/thing.0123abcd"));
+        assert_eq!(i.address, i.repo_address);
+    }
+
+    /// A pin is an explicit identity: not a session address, no membership, no fallback, with the
+    /// gate open or shut.
+    #[test]
+    fn a_pin_wins_and_is_never_a_session_address() {
+        for open in [true, false] {
+            let i = id(open, Some("machine-a/thing.review"));
+            assert_eq!(i.address, "machine-a/thing.review");
+            assert_eq!((i.member_of, i.fallback, i.pinned), (None, None, true));
+            assert_eq!(i.repo_address, "machine-a/thing");
+        }
+    }
+
+    /// An id that is not 8 lower-case hex digits cannot name a drainable mailbox, so it is not made
+    /// into one: the session keeps the repo address as it would below the gate.
+    #[test]
+    fn a_session_id_that_is_not_hex_gets_no_session_address() {
+        for bad in ["", "s1", "0123abc", "zzzzzzzz-1", "-0123abcd"] {
+            let i = identity_for("machine-a", "/src/thing", bad, None, true);
+            assert_eq!(i.address, "machine-a/thing", "id {bad:?} was made a session address");
+            assert_eq!(i.member_of, None, "id {bad:?}");
+        }
+        // The empty id keeps today's "no fallback" and a short one today's fallback.
+        assert_eq!(identity_for("machine-a", "/src/thing", "", None, true).fallback, None);
+    }
+
+    /// Upper-case hex is the same id: the broker takes lower case only, so it is lowered.
+    #[test]
+    fn upper_case_hex_is_lowered_to_the_shape_the_broker_accepts() {
+        assert_eq!(session_suffix("0123ABCD-1"), Some("0123abcd".to_string()));
+        assert_eq!(session_suffix("0123abcd"), Some("0123abcd".to_string()));
+        assert_eq!(session_suffix("0123abcg"), None);
+    }
+
+    #[test]
+    fn the_repo_of_a_session_address_is_found_from_its_shape_alone() {
+        assert_eq!(repo_of_session_address("machine-a/thing.0123abcd").as_deref(), Some("machine-a/thing"));
+        assert_eq!(repo_of_session_address("machine-a/a.b.0123abcd").as_deref(), Some("machine-a/a.b"));
+        for not in [
+            "machine-a/thing",            // the repo address itself
+            "machine-a/thing.review",     // a pinned role
+            "machine-a/thing.0123ABCD",   // upper case is not the drainable shape
+            "machine-a/thing.0123abc",    // 7
+            "machine-a/thing.0123abcde",  // 9
+            "thing.0123abcd",             // no machine
+            "machine-a/.0123abcd",        // no repo
+        ] {
+            assert_eq!(repo_of_session_address(not), None, "{not}");
+        }
+    }
+
+    // ---- the gate -------------------------------------------------------------------------------
+
+    fn gate(v: serde_json::Value) -> Gate {
+        broker_gate(Some(&v))
+    }
+
+    #[test]
+    fn the_gate_opens_at_the_constant_and_stays_open_above_it() {
+        let (a, b, c) = SESSION_ADDRESS_MIN_BROKER;
+        assert_eq!(gate(json!({"version": format!("{a}.{b}.{c}")})), Gate::Open);
+        assert_eq!(gate(json!({"version": "0.5.1"})), Gate::Open);
+        assert_eq!(gate(json!({"version": "0.10.0"})), Gate::Open, "compared as numbers, not text");
+        assert_eq!(gate(json!({"version": "1.0.0"})), Gate::Open);
+    }
+
+    #[test]
+    fn the_gate_is_shut_below_the_constant_and_says_why() {
+        for v in ["0.4.43", "0.4.99", "0.0.1"] {
+            let g = gate(json!({"version": v}));
+            let Gate::Closed(why) = g else { panic!("{v} opened the gate") };
+            assert!(why.contains(v) && why.contains("0.5.0"), "{why}");
+        }
+    }
+
+    /// Nothing that cannot be shown to be new enough counts as new enough.
+    #[test]
+    fn the_gate_is_shut_for_a_broker_that_reports_nothing_usable() {
+        assert!(matches!(gate(json!({"ok": true})), Gate::Closed(_)), "no version is pre-0.2.0");
+        assert!(matches!(gate(json!({"version": "garbage"})), Gate::Closed(_)));
+        assert!(matches!(gate(json!({"version": "0.5.0-dirty"})), Gate::Closed(_)));
+        assert_eq!(broker_gate(None), Gate::Unreachable);
+    }
+
+    /// The release commit moves `Cargo.toml` to the constant, and from then on this build's own
+    /// broker opens the gate. Until then it does not, and that is what `main` does: no session
+    /// address is derived against a real broker. This pins the relation, so bumping the version
+    /// without meaning to open the gate (or the reverse) is seen.
+    #[test]
+    fn this_builds_own_broker_opens_the_gate_only_from_the_release_that_carries_it() {
+        let own = gate(json!({"version": crate::VERSION}));
+        let from_release = crate::update::version_triple(crate::VERSION).is_some_and(|t| t >= SESSION_ADDRESS_MIN_BROKER);
+        assert_eq!(own == Gate::Open, from_release, "{own:?} for {}", crate::VERSION);
+    }
+
+    // ---- the watch command ----------------------------------------------------------------------
+
+    #[test]
+    fn the_watch_command_for_a_session_address_names_its_repo_and_no_fallback() {
+        let cmd = monitor_watch_command_for("amb", &id(true, None));
+        assert_eq!(cmd, "'amb' watch machine-a/thing.0123abcd --member-of machine-a/thing");
+    }
+
+    #[test]
+    fn the_watch_command_below_the_gate_is_what_it_was() {
+        let cmd = monitor_watch_command_for("amb", &id(false, None));
+        assert_eq!(cmd, "'amb' watch machine-a/thing --fallback machine-a/thing.0123abcd");
+        let pinned = monitor_watch_command_for("amb", &id(true, Some("machine-a/thing.review")));
+        assert_eq!(pinned, "'amb' watch machine-a/thing.review");
     }
 }
 

@@ -302,3 +302,26 @@ Decided by Alon on 13 Dec 2026, with the D65 (e) choice of this design.
 
 - **D72 (a): the `drained` notice wakes the returning session**: the mod treats kind `drained` as a
   wake kind by default, because another session may already have acted on that mail.
+
+## Increment 3: what was chosen where the design left it open
+
+Built in the 0.5.0 address-derivation change (`CHANGELOG.md`, Unreleased). The choices:
+
+- **Fallback.** A derived session address has none: two sessions never derive the same one, so there
+  is no 409 to recover from. The repo-address-first-then-fallback logic stays, unchanged, for the
+  repo address (a client below the gate, a session id that is not 8 hex digits), and is gone for a
+  session address. A pin has none either, as before.
+- **A pin is not a member.** A pinned session reads its pin only and never joins the repo mailbox
+  (D70 (a)); `whoami --json` says `member_of: null` for it.
+- **The gate** is one constant, `hook::SESSION_ADDRESS_MIN_BROKER`, read from `/health` by the hook,
+  `whoami`, the CLI's `read` and `ack` of a session-shaped name, and the relay. Unreachable counts as
+  closed for the client (today's behaviour) and as open for the relay (the connect then fails the
+  ordinary way). Until the version in `Cargo.toml` reaches the constant, no real broker opens it.
+- **Wake (D69 (c)).** The member that has been connected longest (lowest connection id) among those
+  pushed the message as repo-mailbox mail; `wake: true` on its frame only.
+- **`read`/`ack` cover both** by merging two ordinary reads in the client, so the broker's `/messages`
+  and `/ack` are unchanged. `ack` moves the repo cursor only as far as the newest unread repo message
+  at or before the id.
+- **Left for later.** The hook does not register the repo address itself (a fourth broker call would
+  not fit the hook's deadline budget); the broker registers it when a member subscribes.
+
