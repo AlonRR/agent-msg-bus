@@ -896,6 +896,14 @@ fn update(from: Option<&str>, to: Option<&str>, dry_run: bool, force: bool) {
     }
 }
 
+/// The version the broker named in config reports on `/health`, or `None` when there is no config,
+/// it cannot be reached within 5 seconds, or it names no version.
+fn broker_version() -> Option<String> {
+    let c = agent_msg_bus::hook::load_config()?;
+    let client = Client::configured(&c.url, &c.token, std::time::Duration::from_secs(5), &c.ca_file).ok()?;
+    client.broker_health()?.get("version")?.as_str().map(str::to_string)
+}
+
 /// `self-update` — install a newer build if there is one, and never be the reason a boot fails.
 ///
 /// The starter script calls this once per boot and passes no arguments, which is the whole point:
@@ -946,7 +954,9 @@ fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) 
             );
             return;
         }
-        match au::run(&au::api_base(), &au::repo(), &to, dry_run, &|_, _| Ok(())) {
+        match au::run(&au::api_base(), &au::repo(), &to, dry_run, &|new, inst| {
+            up::minor_guard(new, inst, &broker_version)
+        }) {
             au::Outcome::Nothing(why) => println!("self-update: {why}."),
             au::Outcome::Failed(why) => eprintln!("self-update: FAILED: {why} - continuing."),
             au::Outcome::Installed { version, to, backup } => {
@@ -986,6 +996,10 @@ fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) 
              nothing was changed."
         ),
         up::SelfUpdate::Install { version } => {
+            if let Err(why) = up::minor_guard(&version, installed.as_deref(), &broker_version) {
+                println!("self-update: {why}");
+                return;
+            }
             if dry_run {
                 println!(
                     "self-update: --dry-run: would install {version} from {} over {}",

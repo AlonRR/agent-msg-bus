@@ -158,8 +158,54 @@ fn serve(spec: Spec) -> Fake {
     Fake { base, hits }
 }
 
+/// A broker that answers `/health` with `version` (or with no version at all), on loopback.
+fn broker(version: Option<&'static str>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let body = match version {
+                    Some(v) => format!(r#"{{"ok":true,"role":"broker","version":"{v}"}}"#),
+                    None => r#"{"ok":true,"role":"broker"}"#.to_string(),
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body.as_bytes());
+            });
+        }
+    });
+    url
+}
+
+/// The config file a machine on the bus has, naming `broker_url`. Replaces any earlier one.
+fn write_config(home: &Path, broker_url: &str) {
+    std::fs::create_dir_all(home.join(".agent-msg-bus")).unwrap();
+    std::fs::write(
+        home.join(".agent-msg-bus").join("config.json"),
+        serde_json::json!({"url": broker_url, "machine": "m", "token": "t", "relay": "127.0.0.1:1"})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+/// A broker far ahead of any build under test, so a test about something else is never held back.
+fn modern_broker() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| broker(Some("99.0.0")))
+}
+
 /// A command for the binary with every ambient setting that could reach the real machine removed.
 fn cmd(home: &Path, fake: Option<&Fake>) -> Command {
+    if !home.join(".agent-msg-bus").join("config.json").exists() {
+        write_config(home, modern_broker());
+    }
     let mut c = Command::new(BIN);
     c.env("HOME", home)
         .env("USERPROFILE", home)
@@ -412,12 +458,7 @@ fn the_session_start_hook_starts_the_update_detached_and_does_not_wait_for_it() 
     let mut spec = Spec::good();
     spec.api_delay = Duration::from_secs(10);
     let fake = serve(spec.clone());
-    std::fs::create_dir_all(d.join(".agent-msg-bus")).unwrap();
-    std::fs::write(
-        d.join(".agent-msg-bus").join("config.json"),
-        r#"{"url":"http://127.0.0.1:1","machine":"m","token":"t","relay":"127.0.0.1:1"}"#,
-    )
-    .unwrap();
+    write_config(&d, modern_broker());
 
     let started = Instant::now();
     let mut child = cmd(&d, Some(&fake))
@@ -449,4 +490,85 @@ fn the_session_start_hook_starts_the_update_detached_and_does_not_wait_for_it() 
         std::fs::read(&to).map(|b| b == spec.asset).unwrap_or(false)
     });
     assert!(d.join("auto-update.stamp").exists());
+}
+
+// ---- clients never get ahead of the broker on a minor version ------------------------------------
+
+/// Run a `self-update` of the release (tag = the crate's version, so a minor ahead of the fake
+/// 0.0.1 install) against a broker that reports `broker_version`.
+fn minor_update(name: &str, broker_url: &str) -> (PathBuf, Vec<u8>, std::process::Output, Fake) {
+    let d = scratch(name);
+    write_config(&d, broker_url);
+    let to = fake_installed(&d, "0.0.1");
+    let before = std::fs::read(&to).unwrap();
+    let fake = serve(Spec::good());
+    let out = self_update(&d, &fake, &to, &[]);
+    (to, before, out, fake)
+}
+
+#[test]
+fn a_minor_is_held_back_while_the_broker_is_older_and_says_why() {
+    let (to, before, out, fake) = minor_update("minor-old", &broker(Some("0.4.9")));
+    assert_eq!(std::fs::read(&to).unwrap(), before, "installed a minor ahead of the broker");
+    assert_eq!(fake.count("/dl/"), 0, "downloaded what it was not going to install");
+    let text = say(&out);
+    assert!(text.contains("broker") && text.contains("0.4.9"), "no reason given: {text}");
+}
+
+#[test]
+fn a_minor_is_installed_once_the_broker_reports_it() {
+    for v in ["0.5.0", "0.5.7", "1.0.0"] {
+        let url = broker(Some(v));
+        let (to, before, out, _) = minor_update(&format!("minor-ok-{v}"), &url);
+        assert_ne!(std::fs::read(&to).unwrap(), before, "held back with the broker on {v}: {}", say(&out));
+    }
+}
+
+#[test]
+fn a_minor_is_held_back_when_the_broker_cannot_be_asked_or_names_no_version() {
+    for (name, url) in [("down", "http://127.0.0.1:1".to_string()), ("nover", broker(None))] {
+        let (to, before, out, _) = minor_update(&format!("minor-{name}"), &url);
+        assert_eq!(std::fs::read(&to).unwrap(), before, "{name}: installed without knowing the broker");
+        assert!(say(&out).contains("broker"), "{name}: no reason given: {}", say(&out));
+    }
+}
+
+#[test]
+fn a_patch_goes_through_whatever_the_broker_says() {
+    for (name, url) in [("down", "http://127.0.0.1:1".to_string()), ("old", broker(Some("0.1.0")))] {
+        let d = scratch(&format!("patch-{name}"));
+        write_config(&d, &url);
+        let to = fake_installed(&d, "0.5.0");
+        let other = scratch(&format!("patch-src-{name}"));
+        let src = fake_installed(&other, "0.5.1");
+        let out = cmd(&d, None)
+            .env("AMB_UPDATE_SOURCE", &src)
+            .args(["self-update", "--to"])
+            .arg(&to)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            std::fs::read(&to).unwrap(),
+            std::fs::read(&src).unwrap(),
+            "{name}: a patch was held back: {}",
+            say(&out)
+        );
+    }
+}
+
+#[test]
+fn an_explicit_source_is_held_to_the_same_rule() {
+    let d = scratch("minor-explicit");
+    write_config(&d, &broker(Some("0.1.0")));
+    let to = fake_installed(&d, "0.0.1");
+    let before = std::fs::read(&to).unwrap();
+    let out = cmd(&d, None)
+        .args(["self-update", "--from", BIN, "--to"])
+        .arg(&to)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(std::fs::read(&to).unwrap(), before, "--from got a minor past the broker");
+    assert!(say(&out).contains("broker"), "{}", say(&out));
 }

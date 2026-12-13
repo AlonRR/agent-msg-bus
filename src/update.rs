@@ -247,6 +247,49 @@ pub fn decide(source_version: Option<&str>, installed: Option<&str>) -> SelfUpda
     }
 }
 
+/// Whether `new` may replace `installed` given the broker's build: **a client never gets ahead of
+/// the broker on a minor version.**
+///
+/// By this project's own rule (CHANGELOG.md) a minor bump is a change every deployed client has to
+/// be updated for: a wire-contract change, or a change to how addresses are derived. Clients update
+/// on their own, within hours of a release, while the broker is upgraded deliberately and later; a
+/// client that moved first would speak a protocol the broker does not. So an update whose
+/// major.minor is above the installed one waits until the broker reports at least that
+/// major.minor.0. A broker that cannot be reached, or names no version, is not evidence it is
+/// ready, so the update waits too. A patch within the installed minor needs no check, and a first
+/// install (nothing installed) has no minor to be ahead of. `broker` is only asked when a minor is
+/// actually crossed.
+pub fn minor_guard(
+    new: &str,
+    installed: Option<&str>,
+    broker: &dyn Fn() -> Option<String>,
+) -> Result<(), String> {
+    let (Some(new_t), Some(old_t)) = (version_triple(new), installed.and_then(version_triple)) else {
+        return Ok(());
+    };
+    if (new_t.0, new_t.1) <= (old_t.0, old_t.1) {
+        return Ok(());
+    }
+    let need = format!("{}.{}.0", new_t.0, new_t.1);
+    match broker() {
+        None => Err(format!(
+            "holding back {new}: it is a new minor over the installed {}, and the broker cannot be \
+             reached or names no version, so it is not known to be on {need} yet. Clients never get \
+             ahead of the broker on a minor.",
+            installed.unwrap_or("?")
+        )),
+        Some(b) => match version_triple(&b) {
+            Some(bt) if bt >= (new_t.0, new_t.1, 0) => Ok(()),
+            _ => Err(format!(
+                "holding back {new}: it is a new minor over the installed {}, and the broker reports \
+                 {b}, below {need}. It installs once the broker is upgraded; clients never get ahead \
+                 of the broker on a minor.",
+                installed.unwrap_or("?")
+            )),
+        },
+    }
+}
+
 /// The three numbers in `x.y.z`, or `None` for anything else.
 ///
 /// Numeric on purpose: compared as text, "0.4.10" sorts below "0.4.9", which would get the
@@ -514,6 +557,29 @@ mod tests {
 
     /// The process doing the update is about to exit, so it is not "still running the old build".
     /// Both machines' updates on 14 and 15 Oct listed it anyway, beside the relay.
+    fn guard(new: &str, installed: Option<&str>, broker: Option<&str>) -> Result<(), String> {
+        minor_guard(new, installed, &|| broker.map(str::to_string))
+    }
+
+    #[test]
+    fn a_new_minor_needs_a_broker_on_that_minor_and_a_patch_needs_nothing() {
+        // Patch, and nothing newer: no broker question at all (a broker that panics proves it).
+        let never = || -> Option<String> { panic!("the broker was asked about a patch") };
+        assert!(minor_guard("0.5.3", Some("0.5.0"), &never).is_ok());
+        assert!(minor_guard("0.5.0", Some("0.5.0"), &never).is_ok());
+        assert!(minor_guard("0.4.9", Some("0.5.0"), &never).is_ok());
+        assert!(minor_guard("0.5.0", None, &never).is_ok(), "a first install has no minor to lead");
+        // A minor.
+        assert!(guard("0.6.0", Some("0.5.2"), Some("0.6.0")).is_ok());
+        assert!(guard("0.6.2", Some("0.5.2"), Some("0.6.0")).is_ok(), "needs the minor, not the patch");
+        assert!(guard("0.6.0", Some("0.5.2"), Some("0.5.9")).unwrap_err().contains("0.5.9"));
+        assert!(guard("0.6.0", Some("0.5.2"), None).is_err());
+        assert!(guard("0.6.0", Some("0.5.2"), Some("junk")).is_err());
+        // A major is a minor too: 1.0 is above 0.9.
+        assert!(guard("1.0.0", Some("0.9.4"), Some("0.9.4")).is_err());
+        assert!(guard("1.0.0", Some("0.9.4"), Some("1.0.0")).is_ok());
+    }
+
     #[test]
     fn the_update_does_not_list_itself() {
         let windows = vec![

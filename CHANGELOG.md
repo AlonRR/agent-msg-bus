@@ -22,6 +22,13 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Automatic updates
+
+- **Clients never get ahead of the broker on a minor version.** `self-update`, from any source,
+  installs a build whose major.minor is above the installed one only when the broker's `/health`
+  reports at least that major.minor.0. A broker that is unreachable or reports no version holds the
+  update back, with the reason printed; a patch within the installed minor needs no check.
+
 ## [0.5.0] — 2026-12-13
 
 ### Inbox mod 0.5.0 (increment 5 of `docs/session-mailboxes.md`)

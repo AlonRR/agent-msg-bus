@@ -146,6 +146,19 @@ An older source is refused here as well, and it matters more here than by hand: 
 source would reinstall itself at every boot. A version that cannot be compared with the installed one
 installs nothing and says so.
 
+### A client never gets ahead of the broker on a minor version
+
+Whatever the source, `self-update` installs a build whose **major.minor is above the installed one**
+only when the broker's `/health` reports at least that `major.minor.0`. By the changelog's rule a
+minor is a wire or address-derivation change every client has to be updated for, and clients update
+within hours of a release while the broker is upgraded deliberately and later: without this a client
+would speak first a protocol its broker does not yet. A broker that cannot be reached (or has no
+config on this machine), or reports no version, counts as "not ready": the update waits, and prints
+why (`holding back 0.6.0: ... the broker reports 0.5.2, below 0.6.0`). A **patch** within the
+installed minor needs no broker check, and neither does a first install. The relay is the same
+binary, so it is covered; its restart onto what is installed needs nothing more. The broker is read
+from the machine's `config.json`; the check asks it once, only when a minor is actually being crossed.
+
 ## ⛔ Do not arm a subscription. Read your mail instead.
 
 **A session holds no `Monitor` subscription by default, and that is a deliberate standing decision
