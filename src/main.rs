@@ -398,6 +398,12 @@ enum Cmd {
         /// should fail loudly rather than quietly answer to a different name.
         #[arg(long)]
         fallback: Option<String>,
+        /// A repo mailbox to read as well, over this same connection: mail sent to it is pushed
+        /// here, each frame names the `mailbox` it came from, and another session's ack of it
+        /// arrives as a `{"frame":"cursor","mailbox":…,"up_to":…}` frame. Needs a broker with
+        /// membership; an older one ignores it and only ADDR's mail arrives.
+        #[arg(long, conflicts_with = "pending")]
+        member_of: Option<String>,
     },
     /// Run a command and report on it to a session as bus mail: when it ends, and when it prints
     /// a line you asked about.
@@ -679,11 +685,11 @@ fn main() {
             let (url, token, ca_file) = resolve_conn(&cli);
             watch_pending(&url, &token, &ca_file, machine.as_deref(), kinds)
         }
-        Cmd::Watch { ref addr, ref relay, ref fallback, .. } => {
+        Cmd::Watch { ref addr, ref relay, ref fallback, ref member_of, .. } => {
             let relay = relay.clone().or_else(|| {
                 agent_msg_bus::hook::load_config().map(|c| c.relay)
             }).unwrap_or_else(|| "127.0.0.1:9451".to_string());
-            watch(&relay, addr.as_deref().unwrap_or_default(), fallback.clone())
+            watch(&relay, addr.as_deref().unwrap_or_default(), fallback.clone(), member_of.clone())
         }
         Cmd::Whoami { json } => whoami(&cli, json),
         Cmd::Job { cmd: JobCmd::Run { ref to, ref from, ref name, ref pattern, ref every, tail, ref command } } => {
@@ -706,8 +712,8 @@ fn main() {
 }
 
 #[tokio::main]
-async fn watch(relay: &str, addr: &str, fallback: Option<String>) -> ! {
-    agent_msg_bus::watch::run(relay, addr, fallback.as_deref()).await
+async fn watch(relay: &str, addr: &str, fallback: Option<String>, member_of: Option<String>) -> ! {
+    agent_msg_bus::watch::run_member(relay, addr, fallback.as_deref(), member_of.as_deref()).await
 }
 
 #[tokio::main]

@@ -292,8 +292,11 @@ type Sock = tokio_tungstenite::WebSocketStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
 >;
 
-fn sub_url(relay: &str, addr: &str) -> String {
-    format!("ws://{}/sub?addr={}", relay.trim_end_matches('/'), crate::client::urlencode(addr))
+fn sub_url(relay: &str, addr: &str, member_of: Option<&str>) -> String {
+    let member = member_of
+        .map(|m| format!("&member_of={}", crate::client::urlencode(m)))
+        .unwrap_or_default();
+    format!("ws://{}/sub?addr={}{member}", relay.trim_end_matches('/'), crate::client::urlencode(addr))
 }
 
 /// Is this the relay saying "somebody else already holds that address"?
@@ -325,11 +328,21 @@ pub async fn bind(
     primary: &str,
     fallback: Option<&str>,
 ) -> Result<(Sock, String), Box<tokio_tungstenite::tungstenite::Error>> {
-    match tokio_tungstenite::connect_async(sub_url(relay, primary)).await {
+    bind_member(relay, primary, fallback, None).await
+}
+
+/// `bind`, for a session that also reads the repo mailbox `member_of` over the same socket.
+pub async fn bind_member(
+    relay: &str,
+    primary: &str,
+    fallback: Option<&str>,
+    member_of: Option<&str>,
+) -> Result<(Sock, String), Box<tokio_tungstenite::tungstenite::Error>> {
+    match tokio_tungstenite::connect_async(sub_url(relay, primary, member_of)).await {
         Ok((sock, _)) => Ok((sock, primary.to_string())),
         Err(e) => match fallback {
             Some(f) if is_conflict(&e) => {
-                let (sock, _) = tokio_tungstenite::connect_async(sub_url(relay, f)).await?;
+                let (sock, _) = tokio_tungstenite::connect_async(sub_url(relay, f, member_of)).await?;
                 Ok((sock, f.to_string()))
             }
             _ => Err(Box::new(e)),
@@ -338,6 +351,11 @@ pub async fn bind(
 }
 
 pub async fn run(relay: &str, addr: &str, fallback: Option<&str>) -> ! {
+    run_member(relay, addr, fallback, None).await
+}
+
+/// `run`, for a session that also reads the repo mailbox `member_of`. Every reconnect says so again.
+pub async fn run_member(relay: &str, addr: &str, fallback: Option<&str>, member_of: Option<&str>) -> ! {
     let mut backoff: u64 = 1;
     let mut announced_down = false;
     let mut connected_once = false;
@@ -353,12 +371,12 @@ pub async fn run(relay: &str, addr: &str, fallback: Option<&str>) -> ! {
         // Fallback is a FIRST-CONNECT decision only. Once a name is bound, reconnects go straight
         // back to it: a 409 then is almost always this watcher's own socket not yet released.
         let attempt = if connected_once {
-            tokio_tungstenite::connect_async(sub_url(relay, &bound))
+            tokio_tungstenite::connect_async(sub_url(relay, &bound, member_of))
                 .await
                 .map(|(s, _)| (s, bound.clone()))
                 .map_err(Box::new)
         } else {
-            bind(relay, addr, fallback).await
+            bind_member(relay, addr, fallback, member_of).await
         };
         match attempt {
             Ok((sock, name)) => {

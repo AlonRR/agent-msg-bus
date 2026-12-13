@@ -50,6 +50,7 @@ agent-msg-bus whoami        # this session's address, the name actually bound, a
 agent-msg-bus peers         # who is on the bus: live/offline, pending counts
 agent-msg-bus peers --pending --json  # this machine's addresses with mail needing a session (broker 0.4.35+)
 agent-msg-bus watch --pending         # the same as a live feed: {address, id, kind, ts} per message (0.4.35+)
+agent-msg-bus watch <session addr> --member-of <repo addr>  # also read the repo mailbox over this one socket (broker 0.4.44+)
 agent-msg-bus job run --to <me> -- <command>  # run it; mail <me> when it ends (0.4.37+)
 agent-msg-bus job watch --to <me> --pid <pid> [--file <log>]  # the same for one already running
 agent-msg-bus remind <me> --in 2h --subject "check the scraper"  # a message to yourself, later (broker 0.4.37+)
@@ -264,6 +265,23 @@ The `.role` half is yours to use deliberately: `pin machine-a/agent-msg-bus.revi
 its own durable mailbox, separate from whoever else is in that repo. A **pinned** address is never
 swapped for a fallback — a pin is an explicit claim, so a collision on one is an error you should
 see rather than a quiet rename.
+
+### Reading a repo mailbox as a member
+
+`watch <addr> --member-of <repo addr>` subscribes `<addr>` and also joins the repo mailbox's
+members, over the same connection. The session is then:
+
+- pushed mail sent to the repo address, as well as its own;
+- replayed both backlogs on connect: its own first, then the repo mailbox's;
+- told when another session acks the repo mailbox.
+
+Each frame then names its mailbox: `"mailbox": "<addr or repo addr>"`, so an `ack` goes to the right
+cursor. A cursor frame looks like `{"frame": "cursor", "mailbox": "<repo addr>", "up_to": "<id>"}`;
+a client counting unread mail drops what is at or below `up_to`. Sessions that do not pass
+`--member-of` see none of this: their frames are unchanged. `--member-of` takes one mailbox address,
+not a pattern. The broker only pushes cursor frames to other members; to keep a session's own ack
+from being announced to itself, send `by` (its own address) in the `/ack` body. A broker older than
+0.4.44 ignores the parameter, and the session then gets its own mailbox only.
 
 ### Sessions started by another session
 

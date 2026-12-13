@@ -102,6 +102,10 @@ pub struct RelayState {
 #[derive(Deserialize)]
 pub struct SubParams {
     pub addr: String,
+    /// The repo mailbox the session also reads. Passed to the broker as it came; the relay does
+    /// not interpret it.
+    #[serde(default)]
+    pub member_of: Option<String>,
 }
 
 pub fn app(state: RelayState) -> Router {
@@ -146,8 +150,9 @@ async fn sub(
         }
     }
     let addr = p.addr.clone();
+    let member_of = p.member_of.filter(|m| !m.is_empty());
     eprintln!("relay: {addr} subscribed");
-    ws.on_upgrade(move |socket| pump(socket, st, addr))
+    ws.on_upgrade(move |socket| pump(socket, st, addr, member_of))
 }
 
 /// One line per lifecycle event. The relay used to log a two-line banner and then nothing at all —
@@ -169,7 +174,7 @@ fn status_frame(addr: &str, state: &str, detail: &str) -> String {
 }
 
 /// Hold the local socket; keep an upstream connection under it for as long as the local one lives.
-async fn pump(local: WebSocket, st: RelayState, addr: String) {
+async fn pump(local: WebSocket, st: RelayState, addr: String, member_of: Option<String>) {
     let release = |st: &RelayState| {
         st.busy.lock().unwrap().remove(&addr);
     };
@@ -191,7 +196,7 @@ async fn pump(local: WebSocket, st: RelayState, addr: String) {
         // Bounded, so that no attempt which was genuinely running can exceed CONNECT_TIMEOUT on any
         // OS. That bound is what lets `booked_attempt` treat a longer measurement as suspension.
         // Built per attempt: a request is consumed by the connect and cannot be cloned.
-        let attempt = match upstream_request(&st.broker, &addr, &st.token) {
+        let attempt = match upstream_request_member(&st.broker, &addr, &st.token, member_of.as_deref()) {
             Err(e) => Err(e),
             Ok(req) => {
                 match tokio::time::timeout(CONNECT_TIMEOUT, connect_upstream(req, st.tls.clone()))
@@ -327,16 +332,29 @@ async fn pump(local: WebSocket, st: RelayState, addr: String) {
 /// as well, because brokers before 0.4.26 read the token on `/sub` only from the query, and a relay
 /// upgraded ahead of its broker must still connect.
 pub fn upstream_url(broker_base: &str, addr: &str, token: &str) -> String {
+    upstream_url_member(broker_base, addr, token, None)
+}
+
+/// `upstream_url`, with `&member_of=` when the session also reads a repo mailbox.
+pub fn upstream_url_member(
+    broker_base: &str,
+    addr: &str,
+    token: &str,
+    member_of: Option<&str>,
+) -> String {
     let (scheme, host) = match broker_base.strip_prefix("https://") {
         Some(rest) => ("wss", rest),
         None => ("ws", broker_base.strip_prefix("http://").unwrap_or(broker_base)),
     };
     let host = host.trim_end_matches('/');
     let addr = crate::client::urlencode(addr);
+    let member = member_of
+        .map(|m| format!("&member_of={}", crate::client::urlencode(m)))
+        .unwrap_or_default();
     if scheme == "wss" {
-        format!("wss://{host}/sub?addr={addr}")
+        format!("wss://{host}/sub?addr={addr}{member}")
     } else {
-        format!("ws://{host}/sub?addr={addr}&token={}", crate::client::urlencode(token))
+        format!("ws://{host}/sub?addr={addr}&token={}{member}", crate::client::urlencode(token))
     }
 }
 
@@ -346,8 +364,18 @@ pub fn upstream_request(
     addr: &str,
     token: &str,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
+    upstream_request_member(broker_base, addr, token, None)
+}
+
+/// `upstream_request`, for a session that also reads the repo mailbox `member_of`.
+pub fn upstream_request_member(
+    broker_base: &str,
+    addr: &str,
+    token: &str,
+    member_of: Option<&str>,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let url = upstream_url(broker_base, addr, token);
+    let url = upstream_url_member(broker_base, addr, token, member_of);
     let mut req = url.into_client_request().map_err(|e| format!("bad broker URL: {e}"))?;
     let bearer = format!("Bearer {token}")
         .parse()
