@@ -29,7 +29,7 @@ check() { # check <what is being claimed> <command...>
 # --- the fake host ---------------------------------------------------------------------------------
 
 new_host() {
-  T=$(mktemp -d)
+  T=$(mktemp -d); export T
   PORT=$("$PY" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   mkdir -p "$T/bin" "$T/data" "$T/incoming"
   cat > "$T/fake_broker.py" << 'PYEOF'
@@ -60,6 +60,12 @@ case "\$1" in
   start) running && exit 0
          "\$AMB_BIN" serve < /dev/null >> "$T/service.log" 2>&1 &
          echo \$! > "\$pidf"
+         # What /proc/<pid>/cmdline and \`systemctl cat\` would show. A test sets <name>.once to
+         # make the NEXT start differ (a flag or a unit line changed under the swap).
+         mkdir -p "$T/proc/4242"
+         if [ -e "$T/cmdline.once" ]; then mv "$T/cmdline.once" "$T/proc/4242/cmdline"
+         else printf 'agent-msg-bus\\0serve\\0--token-binding\\0enforce\\0' > "$T/proc/4242/cmdline"; fi
+         if [ -e "$T/unit.once" ]; then mv "$T/unit.once" "$T/unit.txt"; fi
          exit 0 ;;
   stop) if running; then
           kill "\$(cat "\$pidf")"
@@ -68,6 +74,8 @@ case "\$1" in
         rm -f "\$pidf"
         exit 0 ;;
   is-active) running ;;
+  show) echo 4242 ;;
+  cat) cat "$T/unit.txt" ;;
   reset-failed) exit 0 ;;
   *) exit 1 ;;
 esac
@@ -76,6 +84,8 @@ EOF
   printf 'main database\n' > "$T/data/bus.db"
   printf 'recent commits not yet checkpointed\n' > "$T/data/bus.db-wal"
   printf 'shared memory index\n' > "$T/data/bus.db-shm"
+  printf '[Service]\nExecStart=/usr/local/bin/agent-msg-bus serve --token-binding enforce\n' > "$T/unit.txt"
+  export AMB_PROC="$T/proc"
   export AMB_BIN="$T/bin/agent-msg-bus" AMB_DATA="$T/data" AMB_UNIT=fake.service
   export AMB_HEALTH="127.0.0.1:$PORT" AMB_WAIT=4 SYSTEMCTL="$T/systemctl"
 }
@@ -95,6 +105,19 @@ case "\$1" in
     fi
     echo "agent-msg-bus $v" ;;
   serve)
+    shift; listen=""; db=""
+    while [ \$# -gt 0 ]; do
+      case "\$1" in --listen) listen=\$2; shift 2 ;; --db) db=\$2; shift 2 ;; *) shift ;; esac
+    done
+    if [ -n "\$db" ]; then
+      # A rehearsal on a copy of the database: \`touch \$T/rehearsal-broken-<v>\` makes the build fail on it,
+      # and \`touch \$T/rejects-<v>\` makes it refuse a database 0.0.2 has already opened (a downgrade that fails).
+      [ -e "$T/rehearsal-broken-$v" ] && exit 1
+      if [ -e "$T/rejects-$v" ] && grep -q "opened by 0.0.2" "\$db"; then exit 1; fi
+      echo "opened by $v" >> "\$db"
+      exec "$PY" "$T/fake_broker.py" "$served" "\${listen##*:}"
+    fi
+    [ -e "$T/writes-$v" ] && echo "mail accepted by $v" >> "$T/data/bus.db"
     [ -e "$T/broken-$v" ] && exit 1
     exec "$PY" "$T/fake_broker.py" "$served" "$PORT" ;;
 esac
@@ -246,6 +269,259 @@ check "exit 2 ($OUT)" is "$RC" 2
 check "0.0.1 is back in place" is "$(version_of "$AMB_BIN")" 0.0.1
 check "says NEEDS A PERSON" has "$OUT" "NEEDS A PERSON"
 check "the restore removes the WAL first" has "$OUT" "rm -f $AMB_DATA/bus.db-wal $AMB_DATA/bus.db-shm && cp -a $AMB_DATA/backup-pre-0.0.2/. $AMB_DATA/"
+done_host
+
+# --- the unattended-update additions (docs/broker-auto-update.md): each is off unless asked for -----
+
+# A smoke command the tests hand to the script: it logs its phase, and fails when asked to.
+use_smoke() {
+  export AMB_SMOKE_CMD='echo "$AMB_SMOKE_PHASE $AMB_SMOKE_HEALTH $AMB_SMOKE_VERSION" >> "$T/smoke.log"; [ ! -e "$T/smoke-fail-$AMB_SMOKE_PHASE" ]'
+}
+phases() { cut -d' ' -f1 "$T/smoke.log" 2> /dev/null | tr '\n' ' '; }
+last_line() { printf '%s\n' "$1" | tail -n 1; }
+no_scratch_left() { [ -z "$(find "$AMB_DATA" -maxdepth 1 -name '.rehearsal*' 2> /dev/null)" ]; }
+unset_extras() { unset AMB_REHEARSE AMB_ASSERT_UNCHANGED AMB_SMOKE_CMD AMB_KEEP; }
+
+echo "the last line is one machine-readable result, whatever the outcome"
+host_on_001
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+swap "$T/incoming/agent-msg-bus"
+check "swapped: ($(last_line "$OUT"))" has "$(last_line "$OUT")" 'AMB-RESULT status=swapped exit=0 from=0.0.1 to=0.0.2 '
+check "names the database copy" has "$(last_line "$OUT")" "backup=$AMB_DATA/backup-pre-0.0.2 "
+done_host
+host_on_001
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+swap "$T/incoming/agent-msg-bus" 0000000000000000000000000000000000000000000000000000000000000000
+check "refused: ($(last_line "$OUT"))" has "$(last_line "$OUT")" 'AMB-RESULT status=refused exit=1 '
+check "the reason is in it" has "$(last_line "$OUT")" 'reason="sha256 of '
+done_host
+host_on_001
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/broken-0.0.2"
+swap "$T/incoming/agent-msg-bus"
+check "rolled back: ($(last_line "$OUT"))" has "$(last_line "$OUT")" 'AMB-RESULT status=rolled-back exit=1 from=0.0.1 to=0.0.2 '
+done_host
+host_on_001
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/broken-0.0.2" "$T/broken-0.0.1"
+swap "$T/incoming/agent-msg-bus"
+check "needs a person: ($(last_line "$OUT"))" has "$(last_line "$OUT")" 'AMB-RESULT status=needs-person exit=2 '
+done_host
+
+echo "the rehearsal on a copy is off unless AMB_REHEARSE=1"
+host_on_001
+use_smoke
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+swap "$T/incoming/agent-msg-bus"
+check "exit 0 ($OUT)" is "$RC" 0
+check "only the post-swap check ran" is "$(phases)" "postswap "
+check "result says no rehearsal" has "$(last_line "$OUT")" 'rehearsal=off'
+unset_extras
+done_host
+
+echo "a rehearsal proves the new build on a copy, then the old build on the migrated copy"
+host_on_001
+use_smoke
+export AMB_REHEARSE=1
+cp -a "$AMB_DATA" "$T/data-before"
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+swap "$T/incoming/agent-msg-bus"
+check "exit 0 ($OUT)" is "$RC" 0
+check "new on the copy, old on the migrated copy, then the real swap" is "$(phases)" "rehearsal-new rehearsal-old postswap "
+check "the rehearsal ran on its own port, not the broker's" lacks "$(grep '^rehearsal-new' "$T/smoke.log")" "$AMB_HEALTH"
+check "the smoke command was told the version it expects" has "$(grep '^rehearsal-new' "$T/smoke.log")" " 0.0.2"
+check "the old build was held to its own version" has "$(grep '^rehearsal-old' "$T/smoke.log")" " 0.0.1"
+check "the real database was not opened by the rehearsal" same "$T/data-before/bus.db" "$AMB_DATA/backup-pre-0.0.2/bus.db"
+check "no scratch copy left behind" no_scratch_left
+check "result says rehearsal passed" has "$(last_line "$OUT")" 'rehearsal=passed'
+unset_extras
+done_host
+
+echo "a new build that fails on the copy aborts before the swap, and the old broker keeps serving"
+host_on_001
+use_smoke
+export AMB_REHEARSE=1
+cp -a "$AMB_DATA" "$T/data-before"
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/rehearsal-broken-0.0.2"
+swap "$T/incoming/agent-msg-bus"
+check "exit 1 ($OUT)" is "$RC" 1
+check "0.0.1 is still installed" is "$(version_of "$AMB_BIN")" 0.0.1
+check "0.0.1 serves again" is "$(served_version)" 0.0.1
+check "no rollback binary was made" test ! -e "$AMB_BIN.pre-0.0.2"
+check "no staged copy left" test ! -e "$AMB_BIN.new"
+check "the production database is as it was" same "$T/data-before/bus.db" "$AMB_DATA/bus.db"
+check "no scratch copy left behind" no_scratch_left
+check "says it was the rehearsal" has "$OUT" "rehearsal"
+check "result is aborted" has "$(last_line "$OUT")" 'status=aborted exit=1'
+check "the unit was started again after the stop" is "$(cut -d' ' -f1 "$T/systemctl.log" | grep -E '^(stop|start)$' | tr '\n' ' ')" "stop start "
+unset_extras
+done_host
+
+echo "an old build that cannot open the migrated copy aborts before the swap (the rollback is proven first)"
+host_on_001
+use_smoke
+export AMB_REHEARSE=1
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/rejects-0.0.1"
+swap "$T/incoming/agent-msg-bus"
+check "exit 1 ($OUT)" is "$RC" 1
+check "0.0.1 is still installed and serves" is "$(version_of "$AMB_BIN")$(served_version)" 0.0.10.0.1
+check "the new build was tried first" is "$(phases)" "rehearsal-new "
+check "says the old build" has "$OUT" "old build"
+check "no scratch copy left behind" no_scratch_left
+unset_extras
+done_host
+
+echo "a failing smoke command on the rehearsal aborts before the swap"
+host_on_001
+use_smoke
+export AMB_REHEARSE=1
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/smoke-fail-rehearsal-new"
+swap "$T/incoming/agent-msg-bus"
+check "exit 1 ($OUT)" is "$RC" 1
+check "0.0.1 is still installed and serves" is "$(version_of "$AMB_BIN")$(served_version)" 0.0.10.0.1
+check "the rehearsal stopped at the failing phase" is "$(phases)" "rehearsal-new "
+unset_extras
+done_host
+
+echo "the command line and the unit text must be the same after the swap (AMB_ASSERT_UNCHANGED=1)"
+host_on_001
+export AMB_ASSERT_UNCHANGED=1
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+swap "$T/incoming/agent-msg-bus"
+check "unchanged: exit 0 ($OUT)" is "$RC" 0
+check "result says asserts passed" has "$(last_line "$OUT")" 'asserts=passed'
+unset_extras
+done_host
+host_on_001
+export AMB_ASSERT_UNCHANGED=1
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+printf 'agent-msg-bus\0serve\0--token-binding\0enforce\0--drain-after\0' > "$T/cmdline.once"
+swap "$T/incoming/agent-msg-bus"
+check "a flag added by the new start: rolled back, exit 1 ($OUT)" is "$RC" 1
+check "0.0.1 is installed again and serves" is "$(version_of "$AMB_BIN")$(served_version)" 0.0.10.0.1
+check "says the command line changed" has "$OUT" "command line"
+check "result says asserts failed" has "$(last_line "$OUT")" 'asserts=failed'
+unset_extras
+done_host
+host_on_001
+export AMB_ASSERT_UNCHANGED=1
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+printf '[Service]\nExecStart=/usr/local/bin/agent-msg-bus serve --token-binding warn\n' > "$T/unit.once"
+swap "$T/incoming/agent-msg-bus"
+check "a changed unit: rolled back, exit 1 ($OUT)" is "$RC" 1
+check "0.0.1 is installed again" is "$(version_of "$AMB_BIN")" 0.0.1
+check "says the unit changed" has "$OUT" "unit"
+unset_extras
+done_host
+host_on_001
+export AMB_ASSERT_UNCHANGED=1
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+rm "$T/proc/4242/cmdline"
+swap "$T/incoming/agent-msg-bus"
+check "a command line that cannot be read refuses before the stop" is "$RC" 1
+check "no stop was issued" lacks "$(cat "$T/systemctl.log")" stop
+check "says the command line" has "$OUT" "command line"
+unset_extras
+done_host
+
+echo "a smoke command that fails after the swap rolls back, and runs again on the old build"
+host_on_001
+use_smoke
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/smoke-fail-postswap"
+swap "$T/incoming/agent-msg-bus"
+check "exit 1 ($OUT)" is "$RC" 1
+check "0.0.1 is installed again and serves" is "$(version_of "$AMB_BIN")$(served_version)" 0.0.10.0.1
+check "the smoke command ran after the swap, then after the rollback" is "$(phases)" "postswap postrollback "
+check "the failed build is kept" is "$(version_of "$AMB_BIN.failed-0.0.2")" 0.0.2
+check "result is rolled-back" has "$(last_line "$OUT")" 'status=rolled-back exit=1'
+check "result says smoke failed" has "$(last_line "$OUT")" 'smoke=failed'
+unset_extras
+done_host
+host_on_001
+use_smoke
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/smoke-fail-postswap" "$T/smoke-fail-postrollback"
+swap "$T/incoming/agent-msg-bus"
+check "an old build that answers /health but cannot write needs a person: exit 2 ($OUT)" is "$RC" 2
+check "result is needs-person" has "$(last_line "$OUT")" 'status=needs-person exit=2'
+unset_extras
+done_host
+
+echo "on exit 2 the database as the new build left it is kept as postswap-<v>"
+host_on_001
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/writes-0.0.2" "$T/broken-0.0.2" "$T/broken-0.0.1"
+swap "$T/incoming/agent-msg-bus"
+check "exit 2" is "$RC" 2
+check "the copy holds what the new build wrote" has "$(cat "$AMB_DATA/postswap-0.0.2/bus.db")" "mail accepted by 0.0.2"
+check "the pre-swap backup does not" lacks "$(cat "$AMB_DATA/backup-pre-0.0.2/bus.db")" "mail accepted"
+check "all three files were copied" test -e "$AMB_DATA/postswap-0.0.2/bus.db-wal" -a -e "$AMB_DATA/postswap-0.0.2/bus.db-shm"
+check "says where it is" has "$OUT" "$AMB_DATA/postswap-0.0.2"
+check "the result line names it" has "$(last_line "$OUT")" "postswap=$AMB_DATA/postswap-0.0.2"
+done_host
+host_on_001
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/broken-0.0.2"
+swap "$T/incoming/agent-msg-bus"
+check "a clean rollback makes no postswap copy" test ! -e "$AMB_DATA/postswap-0.0.2"
+done_host
+host_on_001
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+mkdir "$AMB_DATA/postswap-0.0.2"
+swap "$T/incoming/agent-msg-bus"
+check "an existing postswap name refuses, like the other rollback names" has "$OUT" "postswap-0.0.2 already exists"
+check "no stop was issued" lacks "$(cat "$T/systemctl.log")" stop
+done_host
+
+echo "retention keeps the newest AMB_KEEP backups and rollback binaries, by version, only after a good swap"
+stock_old_copies() {
+  for v in 0.0.3 0.0.4 0.0.9 0.0.10; do
+    mkdir "$AMB_DATA/backup-pre-$v"; printf 'x\n' > "$AMB_DATA/backup-pre-$v/bus.db"
+    make_build "$AMB_BIN.pre-$v" "$v"
+  done
+  mkdir "$AMB_DATA/backup-pre-keepme" "$AMB_DATA/postswap-0.0.1"
+  make_build "$AMB_BIN.failed-0.0.4" 0.0.4
+}
+host_on_001
+stock_old_copies
+export AMB_KEEP=3
+make_build "$T/incoming/agent-msg-bus" 0.0.20
+swap "$T/incoming/agent-msg-bus"
+check "exit 0 ($OUT)" is "$RC" 0
+check "the two oldest backups are gone" test ! -e "$AMB_DATA/backup-pre-0.0.3" -a ! -e "$AMB_DATA/backup-pre-0.0.4"
+check "the newest three are kept, 0.0.10 above 0.0.9 by version" test -d "$AMB_DATA/backup-pre-0.0.9" -a -d "$AMB_DATA/backup-pre-0.0.10" -a -d "$AMB_DATA/backup-pre-0.0.20"
+check "the two oldest rollback binaries are gone" test ! -e "$AMB_BIN.pre-0.0.3" -a ! -e "$AMB_BIN.pre-0.0.4"
+check "the newest three rollback binaries are kept" test -e "$AMB_BIN.pre-0.0.9" -a -e "$AMB_BIN.pre-0.0.10" -a -e "$AMB_BIN.pre-0.0.20"
+check "a failed build, a postswap copy and an odd name are never touched" test -e "$AMB_BIN.failed-0.0.4" -a -d "$AMB_DATA/postswap-0.0.1" -a -d "$AMB_DATA/backup-pre-keepme"
+check "says what it removed" has "$OUT" "removed $AMB_DATA/backup-pre-0.0.3"
+unset_extras
+done_host
+host_on_001
+stock_old_copies
+make_build "$T/incoming/agent-msg-bus" 0.0.20
+swap "$T/incoming/agent-msg-bus"
+check "without AMB_KEEP nothing is removed" test -d "$AMB_DATA/backup-pre-0.0.3" -a -e "$AMB_BIN.pre-0.0.3"
+done_host
+host_on_001
+stock_old_copies
+export AMB_KEEP=3
+make_build "$T/incoming/agent-msg-bus" 0.0.20
+touch "$T/broken-0.0.20"
+swap "$T/incoming/agent-msg-bus"
+check "a rolled-back swap removes nothing" test -d "$AMB_DATA/backup-pre-0.0.3" -a -e "$AMB_BIN.pre-0.0.3"
+unset_extras
+done_host
+host_on_001
+export AMB_KEEP=three
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+swap "$T/incoming/agent-msg-bus"
+check "a keep count that is not a number refuses before anything is touched" is "$RC" 1
+check "no stop was issued" lacks "$(cat "$T/systemctl.log")" stop
+unset_extras
 done_host
 
 if [ -n "${AMB_REAL_BIN:-}" ]; then
