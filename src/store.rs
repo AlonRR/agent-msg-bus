@@ -49,13 +49,33 @@ pub struct Message {
     /// the request that made the message; a replacement is never given its predecessor's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_by: Option<String>,
+    /// Set on a copy the broker made when it drained a gone session's mail into its repo mailbox:
+    /// the session address the mail was addressed to. Absent on every other message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drained_from: Option<String>,
+    /// On a drained copy, the id the message had in the session's mailbox, which its sender holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_id: Option<String>,
+    /// On a drained copy, the session whose `ack` first passed it (`ack` with `by`), and when.
+    /// Absent until then, and for an ack that named nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handled_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handled_at: Option<String>,
 }
 
 /// What `row_sent_by` found.
 struct SentRow {
     sender: String,
+    /// Where the sender addressed it.
     recipient: String,
     withdrawn: bool,
+    /// The message to act on: the id asked about, or, when that message was drained, its copy in the
+    /// repo mailbox. After a drain the original looks acked (its session's cursor moved past it) and
+    /// is no longer where the recipient reads, so withdraw, replace and status follow it to the copy.
+    acting_id: String,
+    /// The recipient whose mailbox `acting_id` is in: the copy's, or the same as `recipient`.
+    acked_in: String,
 }
 
 fn message_row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
@@ -71,8 +91,17 @@ fn message_row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         withdrawn_at: r.get(8)?,
         replaces: r.get(9)?,
         signed_by: r.get(10)?,
+        drained_from: r.get(11)?,
+        original_id: r.get(12)?,
+        handled_by: r.get(13)?,
+        handled_at: r.get(14)?,
     })
 }
+
+/// The columns `message_row` reads, in its order. One list, so a column added to `Message` cannot
+/// be missed by one of the queries that build it.
+const MESSAGE_COLS: &str = "id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, \
+     replaces, signed_by, drained_from, original_id, handled_by, handled_at";
 
 /// The address delivery receipts come from. No client can send as it (`/send` refuses it), so a
 /// receipt is the broker's word and never a sender's claim. Not under any machine's name, so no
@@ -81,6 +110,23 @@ pub const RECEIPT_FROM: &str = "broker/receipt";
 
 /// The kind of a delivery receipt. Only the broker makes one.
 pub const RECEIPT_KIND: &str = "receipt";
+
+/// The address `drained` notices come from. Like `RECEIPT_FROM`, no client can send as it.
+pub const DRAIN_FROM: &str = "broker/drain";
+
+/// The kind of the notice a returning session is sent. Only the broker makes one.
+pub const DRAIN_KIND: &str = "drained";
+
+/// Is `addr` the session address of repo mailbox `repo`: `<repo>.<id8>`, eight lowercase hex digits
+/// (the first eight characters of a Claude Code session id)? Only such an address is drained. A
+/// pinned address is a name somebody chose, and it never drains; the `.role` form `<repo>.<role>`
+/// is a pin, so it must not match.
+pub fn is_session_address_of(addr: &str, repo: &str) -> bool {
+    let Some(rest) = addr.strip_prefix(repo).and_then(|r| r.strip_prefix('.')) else {
+        return false;
+    };
+    rest.len() == 8 && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 /// Why a sender's change to a message was refused. `Display` says it in words for the caller.
 #[derive(Debug, Clone, PartialEq)]
@@ -454,6 +500,13 @@ impl Store {
             // The address whose key verified the request (docs/signed-senders.md). NULL for every
             // message from before signing and for any that was not signed.
             ("signed_by", "ALTER TABLE messages ADD COLUMN signed_by TEXT;"),
+            // A copy made when a gone session's mail was drained into its repo mailbox: where it was
+            // addressed (`drained_from`), the id it had there (`original_id`), and the session that
+            // first acked past it (`handled_by`, `handled_at`). NULL on every other message.
+            ("drained_from", "ALTER TABLE messages ADD COLUMN drained_from TEXT;"),
+            ("original_id", "ALTER TABLE messages ADD COLUMN original_id TEXT;"),
+            ("handled_by", "ALTER TABLE messages ADD COLUMN handled_by TEXT;"),
+            ("handled_at", "ALTER TABLE messages ADD COLUMN handled_at TEXT;"),
         ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1")?
@@ -471,7 +524,21 @@ impl Store {
             conn.execute_batch("ALTER TABLE timers ADD COLUMN signed_by TEXT;")?;
         }
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS messages_replaces ON messages(replaces) WHERE replaces IS NOT NULL;",
+            "CREATE INDEX IF NOT EXISTS messages_replaces ON messages(replaces) WHERE replaces IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS messages_original ON messages(original_id) WHERE original_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS messages_drained_from ON messages(drained_from) WHERE drained_from IS NOT NULL;
+             -- A session address that subscribed as a member of a repo mailbox, and so may drain into
+             -- it (docs/session-mailboxes.md). `disconnected_at` is wall-clock UTC, in `ts_of` form:
+             -- when its last socket went, NULL while it has one. `drained_at` is set while it is drained
+             -- (its alias to the repo is in `aliases`). `noticed_to` is the newest copy a `drained`
+             -- notice has already listed. A pinned or repo address never has a row.
+             CREATE TABLE IF NOT EXISTS drainable(
+               addr TEXT PRIMARY KEY,
+               repo TEXT NOT NULL,
+               disconnected_at TEXT,
+               drained_at TEXT,
+               noticed_to TEXT NOT NULL DEFAULT ''
+             );",
         )?;
         Ok(Store { conn })
     }
@@ -562,6 +629,265 @@ impl Store {
         Ok(())
     }
 
+    // ---- draining a gone session's mail into its repo mailbox (docs/session-mailboxes.md) ------
+    //
+    // Which addresses may drain is decided at subscribe time and kept in `drainable`: a session
+    // address (`is_session_address_of`) that subscribed as a member of its repo mailbox. A pinned or
+    // repo address never gets a row, so nothing here can reach it. The clock is a wall-clock time in
+    // the same row, so a broker restart keeps it.
+
+    /// A socket subscribed as `addr`. Makes `addr` drainable to `member_of` when it is that repo's
+    /// session address, and in every case stops its clock: it is connected.
+    ///
+    /// An address that subscribes with no `member_of`, or with a name that is not a session
+    /// address, is not drainable, and any row it had is dropped: a client that stopped saying it
+    /// belongs to a repo has said it no longer wants this.
+    pub fn note_subscription(&self, addr: &str, member_of: Option<&str>) -> Result<()> {
+        match member_of.filter(|repo| is_session_address_of(addr, repo)) {
+            Some(repo) => {
+                self.conn.execute(
+                    "INSERT INTO drainable(addr, repo, disconnected_at) VALUES (?1, ?2, NULL)
+                     ON CONFLICT(addr) DO UPDATE SET repo = ?2, disconnected_at = NULL",
+                    params![addr, repo],
+                )?;
+            }
+            None => {
+                self.conn.execute("DELETE FROM drainable WHERE addr = ?1 AND drained_at IS NULL", params![addr])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The last socket of `addr` went at `now` (wall clock). Starts its clock.
+    pub fn note_disconnect(&self, addr: &str, now: time::OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drainable SET disconnected_at = ?2 WHERE addr = ?1 AND drained_at IS NULL",
+            params![addr, ts_of(now)],
+        )?;
+        Ok(())
+    }
+
+    /// Start the clock of every drainable address that has none and no socket (`is_live`), at `now`.
+    ///
+    /// A socket that was live when the broker died never released, so its row says it is still
+    /// connected. The clock starts when the broker next looks, which is never earlier than the
+    /// truth, and an existing stamp is never touched. Returns how many it stamped.
+    pub fn stamp_unstamped(&self, now: time::OffsetDateTime, is_live: &dyn Fn(&str) -> bool) -> Result<usize> {
+        let addrs: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT addr FROM drainable WHERE disconnected_at IS NULL AND drained_at IS NULL ORDER BY addr")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<_>>()?
+        };
+        let mut n = 0;
+        for a in addrs {
+            if is_live(&a) {
+                continue;
+            }
+            self.conn.execute(
+                "UPDATE drainable SET disconnected_at = ?2 WHERE addr = ?1 AND disconnected_at IS NULL",
+                params![a, ts_of(now)],
+            )?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Drainable addresses, not yet drained, whose last socket went at or before `cutoff_ts` (a
+    /// `ts_of` time: now less the grace). The caller checks they still have no socket.
+    pub fn drain_due(&self, cutoff_ts: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT addr FROM drainable
+              WHERE drained_at IS NULL AND disconnected_at IS NOT NULL AND disconnected_at <= ?1
+              ORDER BY addr",
+        )?;
+        let rows = stmt.query_map(params![cutoff_ts], |r| r.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// When the last socket of a drainable address went, or `None`: not drainable, or it has one.
+    pub fn disconnected_at(&self, addr: &str) -> Result<Option<String>> {
+        let found: Option<Option<String>> = self
+            .conn
+            .query_row("SELECT disconnected_at FROM drainable WHERE addr = ?1", params![addr], |r| r.get(0))
+            .ok();
+        Ok(found.flatten())
+    }
+
+    pub fn is_drainable(&self, addr: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT 1 FROM drainable WHERE addr = ?1", params![addr], |_| Ok(true)).unwrap_or(false))
+    }
+
+    /// Is `addr` drained now: its mail goes to its repo mailbox until it returns?
+    pub fn is_drained(&self, addr: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM drainable WHERE addr = ?1 AND drained_at IS NOT NULL", params![addr], |_| Ok(true))
+            .unwrap_or(false))
+    }
+
+    /// Drain `addr`: in one transaction, re-file each unread message as a new message to its repo
+    /// mailbox, move the session's cursor past them, and alias the session address to the repo.
+    /// Returns the copies, already stored, for the caller to push.
+    ///
+    /// **Not `migrate`.** `migrate` writes the successor's cursor as the older of the two, and a
+    /// session's cursor is usually behind the repo's, so it would move the repo cursor back and
+    /// replay the repo mailbox's whole acked history. Here the repo cursor is never written: the
+    /// copies get new ids, which sort above it, so they are unread there and nothing else is.
+    ///
+    /// A copy keeps the original's sender, kind, subject, body, reply_to, ts and `signed_by` (the
+    /// signature was verified when the original was stored, and the broker made the copy), and
+    /// gains `drained_from` and `original_id`. A withdrawn message is not drained. A message
+    /// addressed to a pattern the repo mailbox already receives is not copied, since the repo has it:
+    /// copying would hand it two. The session's cursor still moves past it.
+    ///
+    /// Nothing happens for an address that is not drainable, is drained already, or is an alias of
+    /// something (a pin migrated by hand): an empty list, and nothing written.
+    pub fn drain_session(&self, addr: &str, now: time::OffsetDateTime) -> Result<Vec<Message>> {
+        let tx = self.write_tx()?;
+        let repo: Option<String> = self
+            .conn
+            .query_row("SELECT repo FROM drainable WHERE addr = ?1 AND drained_at IS NULL", params![addr], |r| r.get(0))
+            .ok();
+        let Some(repo) = repo else { return Ok(Vec::new()) };
+        if self.mailbox_of(addr)? != addr {
+            return Ok(Vec::new());
+        }
+        // The repo mailbox needs a cursor, or `pending_for` reads it as the beginning of time and
+        // the whole history it matches is unread there.
+        self.ensure_registered(&repo, repo.split('/').next().unwrap_or_default())?;
+        let repo_owner = self.mailbox_of(&repo)?;
+        let repo_names = self.names_for(&repo_owner)?;
+        let pending = self.pending_for(addr)?;
+        let at = ts_of(now);
+        let mut new_ids = Vec::new();
+        for m in &pending {
+            if repo_names.iter().any(|n| addr_matches(&m.to, n)) {
+                continue;
+            }
+            let newest: Option<String> = self.conn.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0))?;
+            let (id, _) = mint_after(newest.as_deref(), now);
+            self.conn.execute(
+                "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, signed_by, drained_from, original_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![id, m.ts, m.from, repo, m.kind, m.subject, m.body, m.reply_to, m.signed_by, addr, m.id],
+            )?;
+            new_ids.push(id);
+        }
+        if let Some(last) = pending.last() {
+            self.conn.execute(
+                "INSERT INTO cursors(addr, up_to) VALUES (?1, ?2)
+                 ON CONFLICT(addr) DO UPDATE SET up_to = ?2 WHERE ?2 > cursors.up_to",
+                params![addr, last.id],
+            )?;
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO aliases(alias, target, created_at) VALUES (?1, ?2, ?3)",
+            params![addr, repo, at],
+        )?;
+        self.conn.execute("UPDATE drainable SET drained_at = ?2 WHERE addr = ?1", params![addr, at])?;
+        tx.commit()?;
+        new_ids.iter().filter_map(|id| self.by_id(id).transpose()).collect()
+    }
+
+    /// A session subscribed as `addr`. If it was drained, it takes its name back: the alias goes,
+    /// and if anything was drained since the last notice, one `drained` notice is stored for it.
+    ///
+    /// The copies stay in the repo mailbox (D67 (a)). The notice is an ordinary stored message from
+    /// `broker/drain`, so it survives a restart and is acked like any message. One line per copy:
+    ///
+    /// ```text
+    /// drained <n> message(s) from <session> to <repo> at <time drained>
+    /// <original id> -> <copy id> | from <sender> | kind <kind> | subject: <subject> | <state>
+    /// ```
+    ///
+    /// where `<state>` is `unread`, `handled by <session> at <time>`, `acked, handler not recorded`
+    /// (an ack that named nobody) or `withdrawn by its sender`. No bodies. Returns the notice, or
+    /// `None` when the address was not drained or had nothing unread to drain.
+    ///
+    /// The caller does the take-back before it replays the session's backlog, so the replay is what
+    /// delivers the notice and the alias is gone by then.
+    pub fn take_back(&self, addr: &str, now: time::OffsetDateTime) -> Result<Option<Message>> {
+        let tx = self.write_tx()?;
+        let row: Option<(String, Option<String>, String)> = self
+            .conn
+            .query_row("SELECT repo, drained_at, noticed_to FROM drainable WHERE addr = ?1", params![addr], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .ok();
+        let Some((repo, Some(drained_at), noticed_to)) = row else { return Ok(None) };
+        self.conn.execute("DELETE FROM aliases WHERE alias = ?1 AND target = ?2", params![addr, repo])?;
+        let copies: Vec<Message> = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {MESSAGE_COLS} FROM messages WHERE drained_from = ?1 AND id > ?2 ORDER BY id ASC"
+            ))?;
+            let rows = stmt.query_map(params![addr, noticed_to], message_row)?;
+            rows.collect::<Result<_>>()?
+        };
+        // The clock is for a session that is gone; this one is back.
+        self.conn.execute(
+            "UPDATE drainable SET drained_at = NULL, disconnected_at = NULL, noticed_to = ?2 WHERE addr = ?1",
+            params![addr, copies.last().map(|c| c.id.clone()).unwrap_or(noticed_to)],
+        )?;
+        if copies.is_empty() {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let repo_cursor = self.cursor_of(&self.mailbox_of(&repo)?)?;
+        let one_line = |s: &str| s.replace(['\r', '\n'], " ");
+        let mut body = format!("drained {} message(s) from {addr} to {repo} at {drained_at}\n", copies.len());
+        for c in &copies {
+            let state = if c.withdrawn_at.is_some() {
+                "withdrawn by its sender".to_string()
+            } else if let Some(by) = &c.handled_by {
+                format!("handled by {by} at {}", c.handled_at.as_deref().unwrap_or("an unrecorded time"))
+            } else if c.id.as_str() <= repo_cursor.as_str() {
+                "acked, handler not recorded".to_string()
+            } else {
+                "unread".to_string()
+            };
+            body.push_str(&format!(
+                "{} -> {} | from {} | kind {} | subject: {} | {state}\n",
+                c.original_id.as_deref().unwrap_or("?"),
+                c.id,
+                c.from,
+                c.kind,
+                one_line(&c.subject),
+            ));
+        }
+        let _ = now;
+        let id = self.insert(
+            &NewMessage {
+                from: DRAIN_FROM.into(),
+                to: addr.into(),
+                kind: DRAIN_KIND.into(),
+                subject: format!("drained: {} message(s) moved to {repo}", copies.len()),
+                body,
+                reply_to: String::new(),
+            },
+            false,
+            None,
+            None,
+        )?;
+        tx.commit()?;
+        self.by_id(&id)
+    }
+
+    /// Every copy the broker made when it drained `addr`'s mail, acked or not, oldest first, the
+    /// newest `limit` of them. Reads the stored log, so it does not move a cursor.
+    pub fn drained_copies(&self, addr: &str, limit: usize) -> Result<Vec<Message>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE drained_from = ?1 ORDER BY id ASC"))?;
+        let rows = stmt.query_map(params![addr], message_row)?;
+        let mut out: Vec<Message> = rows.collect::<Result<_>>()?;
+        if out.len() > limit {
+            out = out.split_off(out.len() - limit);
+        }
+        Ok(out)
+    }
+
     pub fn send(&self, m: &NewMessage) -> Result<String> {
         self.insert(m, false, None, None)
     }
@@ -638,8 +964,41 @@ impl Store {
         let found = self.conn.query_row(
             "SELECT sender, recipient, withdrawn_at FROM messages WHERE id = ?1",
             params![id],
-            |r| Ok(SentRow { sender: r.get(0)?, recipient: r.get(1)?, withdrawn: r.get::<_, Option<String>>(2)?.is_some() }),
+            |r| {
+                Ok(SentRow {
+                    sender: r.get(0)?,
+                    recipient: r.get(1)?,
+                    withdrawn: r.get::<_, Option<String>>(2)?.is_some(),
+                    acting_id: String::new(),
+                    acked_in: String::new(),
+                })
+            },
         );
+        let found = found.map(|mut row| {
+            row.acting_id = id.to_string();
+            row.acked_in = row.recipient.clone();
+            row
+        });
+        let found = match found {
+            Ok(mut row) if row.sender == from => {
+                let copy: Option<(String, String, bool)> = self
+                    .conn
+                    .query_row(
+                        "SELECT id, recipient, withdrawn_at IS NOT NULL FROM messages WHERE original_id = ?1
+                          ORDER BY id LIMIT 1",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok();
+                if let Some((copy_id, copy_to, copy_withdrawn)) = copy {
+                    row.acting_id = copy_id;
+                    row.acked_in = copy_to;
+                    row.withdrawn = row.withdrawn || copy_withdrawn;
+                }
+                Ok(row)
+            }
+            other => other,
+        };
         match found {
             Ok(row) if row.sender == from => Ok(Ok(row)),
             Ok(_) => Ok(Err(Refusal::NotSender)),
@@ -662,10 +1021,13 @@ impl Store {
         if row.withdrawn {
             return Ok(Ok(false));
         }
-        if self.is_acked(&row.recipient, id)? {
+        if self.is_acked(&row.acked_in, &row.acting_id)? {
             return Ok(Err(Refusal::Acked));
         }
         self.mark_withdrawn(id)?;
+        if row.acting_id != id {
+            self.mark_withdrawn(&row.acting_id)?;
+        }
         tx.commit()?;
         Ok(Ok(true))
     }
@@ -702,10 +1064,13 @@ impl Store {
         if row.recipient != m.to {
             return Ok(Err(Refusal::OtherRecipient));
         }
-        if self.is_acked(&row.recipient, id)? {
+        if self.is_acked(&row.acked_in, &row.acting_id)? {
             return Ok(Err(Refusal::Acked));
         }
         self.mark_withdrawn(id)?;
+        if row.acting_id != id {
+            self.mark_withdrawn(&row.acting_id)?;
+        }
         let new_id = self.insert(m, receipt, Some(id), signed_by)?;
         tx.commit()?;
         Ok(Ok(new_id))
@@ -723,7 +1088,7 @@ impl Store {
                 .query_row("SELECT MIN(id) FROM messages WHERE replaces = ?1", params![id], |r| r.get(0))?;
             return Ok(Ok(by.map_or(State::Withdrawn, |by| State::Replaced { by })));
         }
-        let acked = self.is_acked(&row.recipient, id)?;
+        let acked = self.is_acked(&row.acked_in, &row.acting_id)?;
         Ok(Ok(if acked { State::Acked } else { State::Unread }))
     }
 
@@ -1011,6 +1376,10 @@ impl Store {
     }
 
     /// Undelivered messages for `addr`, oldest first. Idempotent until acked.
+    ///
+    /// A message that was drained is not pending anywhere: its copy is. The alias a drain writes
+    /// makes the repo mailbox answer to the session's name, so without this the original, still
+    /// addressed to that name and above the repo cursor, would show beside its own copy.
     pub fn pending_for(&self, addr: &str) -> Result<Vec<Message>> {
         // Resolve to the mailbox first. An aliased name has no reading position of its own any
         // more, and consulting the stale one it kept is what left a migrated-from address reporting
@@ -1023,10 +1392,11 @@ impl Store {
             .unwrap_or_default();
 
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces, signed_by
+            &format!("SELECT {MESSAGE_COLS}
                FROM messages
               WHERE id > ?1 AND withdrawn_at IS NULL AND (sender <> ?2 OR kind = 'timer')
-              ORDER BY id ASC",
+                AND id NOT IN (SELECT original_id FROM messages WHERE original_id IS NOT NULL)
+              ORDER BY id ASC"),
         )?;
         let rows = stmt.query_map(params![cursor, owner], message_row)?;
 
@@ -1035,10 +1405,27 @@ impl Store {
         //
         // Matched against every name this address answers to, so a migrated mailbox receives mail
         // that was addressed to its predecessor. The sender is still excluded by its own address.
+        //
+        // A name that is a drained session's gets a floor: its own cursor, which the drain moved past
+        // everything the session had read or that was copied. Mail addressed to it above the floor
+        // arrived after the drain and is the repo mailbox's; mail at or below it was the session's
+        // (acked, or copied), and the alias must not hand the repo that history as unread.
+        let mut floors: Vec<(String, String)> = Vec::new();
+        for n in names.iter().filter(|n| **n != owner) {
+            if self.is_drained(n)? {
+                floors.push((n.clone(), self.cursor_of(n)?));
+            }
+        }
+        let reaches = |m: &Message| {
+            names.iter().any(|n| {
+                addr_matches(&m.to, n)
+                    && floors.iter().find(|(f, _)| f == n).is_none_or(|(_, floor)| m.id.as_str() > floor.as_str())
+            })
+        };
         let mut out = Vec::new();
         for row in rows {
             let m = row?;
-            if names.iter().any(|n| addr_matches(&m.to, n)) {
+            if reaches(&m) {
                 out.push(m);
             }
         }
@@ -1050,8 +1437,8 @@ impl Store {
     /// recipient would see something no replay could reproduce.
     pub fn by_id(&self, id: &str) -> Result<Option<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces, signed_by
-               FROM messages WHERE id = ?1",
+            &format!("SELECT {MESSAGE_COLS}
+               FROM messages WHERE id = ?1"),
         )?;
         let mut rows = stmt.query_map(params![id], message_row)?;
         rows.next().transpose()
@@ -1068,6 +1455,13 @@ impl Store {
     /// The receipts and the cursor move in one transaction, so a receipt is made once, however the
     /// ack is repeated.
     pub fn ack(&self, addr: &str, up_to: &str) -> Result<Vec<Message>> {
+        self.ack_by(addr, up_to, None)
+    }
+
+    /// `ack`, naming the session that acked (`by`). Each drained copy this ack is the first to pass
+    /// is marked `handled_by` and `handled_at`, in the same transaction as the cursor, so who took
+    /// a copy is recorded once and survives a restart. An ack that names nobody marks nothing.
+    pub fn ack_by(&self, addr: &str, up_to: &str, by: Option<&str>) -> Result<Vec<Message>> {
         // REFUSE ANYTHING THAT IS NOT AN ID. The cursor is compared lexicographically, so a stray
         // string is not a slightly-wrong cursor — prose sorts above every id that can ever be
         // minted, and this mailbox would then match nothing for the rest of its life. Silently.
@@ -1088,8 +1482,33 @@ impl Store {
             params![owner, up_to],
         )?;
         let made = if up_to > before.as_str() { self.issue_receipts(&owner, &before, up_to)? } else { Vec::new() };
+        if let (Some(by), true) = (by, up_to > before.as_str()) {
+            self.mark_handled(&owner, &before, up_to, by)?;
+        }
         tx.commit()?;
         made.iter().filter_map(|id| self.by_id(id).transpose()).collect()
+    }
+
+    /// Mark the drained copies in `(before, up_to]` that `owner` holds as handled by `by`, now.
+    fn mark_handled(&self, owner: &str, before: &str, up_to: &str, by: &str) -> Result<()> {
+        let copies: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, recipient FROM messages
+                  WHERE drained_from IS NOT NULL AND handled_by IS NULL AND id > ?1 AND id <= ?2",
+            )?;
+            let rows = stmt.query_map(params![before, up_to], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_>>()?
+        };
+        let now = ts_of(time::OffsetDateTime::now_utc());
+        for (id, recipient) in copies {
+            if self.mailbox_of(&recipient)? == owner {
+                self.conn.execute(
+                    "UPDATE messages SET handled_by = ?1, handled_at = ?2 WHERE id = ?3",
+                    params![by, now, id],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Send each flagged message in `(before, up_to]` that `owner` receives its sender's receipt,
@@ -1143,10 +1562,10 @@ impl Store {
     pub fn history(&self, addr: &str, since: Option<&str>, limit: usize) -> Result<Vec<Message>> {
         let since = since.unwrap_or("");
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces, signed_by
+            &format!("SELECT {MESSAGE_COLS}
                FROM messages
               WHERE id > ?1
-              ORDER BY id ASC",
+              ORDER BY id ASC"),
         )?;
         let rows = stmt.query_map(params![since], message_row)?;
         // Sent-or-received: a session recovering a conversation wants both halves, not just inbound.
@@ -1340,8 +1759,8 @@ impl Store {
     /// accepted, stored forever, and invisible — the sender having been told it would be delivered.
     pub fn orphaned_messages(&self, limit: usize) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, replaces, signed_by
-               FROM messages ORDER BY id DESC",
+            &format!("SELECT {MESSAGE_COLS}
+               FROM messages ORDER BY id DESC"),
         )?;
         let rows = stmt.query_map([], message_row)?;
         let mut out = Vec::new();
@@ -1387,6 +1806,7 @@ impl Store {
         let stranded = self.pending_owned_by(addr).map(|v| v.len()).unwrap_or(0) + held as usize;
         let n = self.conn.execute("DELETE FROM registry WHERE addr = ?1", params![addr])?;
         self.conn.execute("DELETE FROM cursors WHERE addr = ?1", params![addr])?;
+        self.conn.execute("DELETE FROM drainable WHERE addr = ?1", params![addr])?;
         Ok((n > 0, stranded))
     }
 

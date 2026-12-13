@@ -283,6 +283,40 @@ not a pattern. The broker only pushes cursor frames to other members; to keep a 
 from being announced to itself, send `by` (its own address) in the `/ack` body. A broker older than
 0.4.44 ignores the parameter, and the session then gets its own mailbox only.
 
+### When a session is gone: the drain
+
+A broker started with `serve --drain-after <time>` moves a session's unread mail into its repo
+mailbox once the session has had no connection for that long (30 minutes if the flag has no value).
+Nothing is stranded under a name nobody holds. This is for a **session address**
+`<repo>.<8 hex digits>` that subscribed with `--member-of` its repo address; a pinned address and the
+repo address itself never drain. A broker without the flag never does it.
+
+What a session sees:
+
+- **Its mail is in the repo mailbox.** Each unread message is copied there with a new id, as unread,
+  keeping its sender, kind, subject, body, `reply_to` and verified `signed_by`. `read` marks a copy
+  `drained from <session address> (original id <id>)`, and the JSON gains `drained_from` and
+  `original_id`. Later mail sent to the session's address lands in the repo mailbox too.
+- **`withdraw`, `send --replaces` and `status` take the id you were given**, the original, and
+  follow it to the copy.
+- **Coming back.** A session that subscribes again takes its name back. The copies stay in the repo
+  mailbox, because another session may have acted on them. If anything was drained, the session is
+  sent one message of kind `drained` from `broker/drain`. It lists each copy, with no bodies:
+
+  ```text
+  drained 2 message(s) from machine-a/repo.1a2b3c4d to machine-a/repo at 2026-12-13T14:00:00.000Z
+  <original id> -> <copy id> | from <sender> | kind <kind> | subject: <subject> | unread
+  <original id> -> <copy id> | from <sender> | kind <kind> | subject: <subject> | handled by <address> at <time>
+  ```
+
+  The last column is `unread`, `handled by <address> at <time>`, `acked, handler not recorded` (an
+  ack that named nobody) or `withdrawn by its sender`. Nothing can send as `broker/drain`, or with
+  kind `drained`.
+- **Who handled a copy.** `ack` with `by` (the acking session's own address) records `handled_by`
+  and `handled_at` on each drained copy it is the first to pass. An ack without `by` records nothing.
+- **`read <session address> --drained`** lists every copy made from that address, acked or not,
+  with who handled it. It needs a broker with the drain and refuses an older one's reply.
+
 ### Sessions started by another session
 
 Whatever starts a session can give it its own mailbox by setting `AMB_ADDRESS` in its environment.

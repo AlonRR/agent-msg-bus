@@ -93,6 +93,14 @@ enum Cmd {
         /// Provisional registrations older than this, with no live socket, are forgotten.
         #[arg(long, default_value_t = 6)]
         provisional_hours: i64,
+        /// Drain a session's unread mail into its repo mailbox once it has had no live connection
+        /// for this long: `30m`, `90s`, `2h`. Given with no value, 30m. Absent: nothing drains.
+        ///
+        /// Only a session address (`<repo>.<8 hex digits>`) that subscribed as a member of its repo
+        /// mailbox drains; a pinned or repo address never does. The clock is wall time kept in the
+        /// database, so a restart keeps it. See docs/session-mailboxes.md.
+        #[arg(long, num_args = 0..=1, default_missing_value = "30m", value_name = "DURATION")]
+        drain_after: Option<String>,
     },
     /// Keys for signed senders. Run by a person, never by a session.
     Key {
@@ -279,6 +287,10 @@ enum Cmd {
         /// counts everything waiting, shown or not, so `--limit 0` asks for the count alone.
         #[arg(long, requires = "unread")]
         json: bool,
+        /// Every copy the broker made when it drained this address's mail into its repo mailbox,
+        /// acked or not, with who handled each. Needs a broker that has the drain.
+        #[arg(long, conflicts_with_all = ["since", "unread"])]
+        drained: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -663,7 +675,14 @@ fn main() {
             keys,
             sweep_minutes,
             provisional_hours,
+            drain_after,
         } => {
+            let drain_grace = drain_after.as_deref().map(|d| {
+                agent_msg_bus::server::parse_duration(d).unwrap_or_else(|why| {
+                    eprintln!("agent-msg-bus: --drain-after: {why}");
+                    std::process::exit(2);
+                })
+            });
             serve(
                 &listen,
                 &db,
@@ -673,6 +692,7 @@ fn main() {
                 keys.as_deref(),
                 sweep_minutes,
                 provisional_hours,
+                drain_grace,
             )
         }
         Cmd::Relay { ref listen } => {
@@ -942,6 +962,16 @@ fn print_message(m: &agent_msg_bus::store::Message) {
     if let Some(old) = &m.replaces {
         println!("note    : replaces {old}");
     }
+    if let Some(from) = &m.drained_from {
+        // The broker moved this here from a session that was gone; the original id is the one its
+        // sender holds. Said so a session that handles it knows it was not its own mail.
+        println!("note    : drained from {from} (original id {})", m.original_id.as_deref().unwrap_or("unknown"));
+        match (&m.handled_by, &m.handled_at) {
+            (Some(by), Some(at)) => println!("note    : handled by {by} at {at}"),
+            (Some(by), None) => println!("note    : handled by {by}"),
+            _ => {}
+        }
+    }
     if let Some(at) = &m.withdrawn_at {
         println!("note    : WITHDRAWN {at} (its sender took it back; it was never delivered as unread)");
     }
@@ -1159,6 +1189,7 @@ async fn serve(
     keys: Option<&str>,
     sweep_minutes: u64,
     provisional_hours: i64,
+    drain_grace: Option<std::time::Duration>,
 ) {
     let auth = match (tokens, insecure) {
         (Some(path), _) => match Auth::from_file(path) {
@@ -1236,6 +1267,10 @@ async fn serve(
     }
     // Timers: without this task a broker holds them for ever while answering /health.
     agent_msg_bus::server::start_timers(state.clone());
+    // The drain is off unless asked for. With it on, the task is what makes the grace a behaviour.
+    if let Some(grace) = drain_grace {
+        agent_msg_bus::server::spawn_drainer(state.clone(), grace);
+    }
 
     let listener = match tokio::net::TcpListener::bind(listen).await {
         Ok(l) => l,
@@ -1246,6 +1281,10 @@ async fn serve(
     };
     println!("agent-msg-bus listening on {listen}, db {db}");
     println!("timers: delivering held messages as they come due, checked every second");
+    match drain_grace {
+        Some(g) => println!("drain: a session address gone for {}s has its unread mail moved to its repo mailbox", g.as_secs_f64()),
+        None => println!("drain: off (--drain-after turns it on)"),
+    }
     if sweep_minutes > 0 {
         println!("sweeping provisional registrations older than {provisional_hours}h every {sweep_minutes}m");
     } else {
@@ -1439,6 +1478,17 @@ fn run_client(cli: &Cli) {
                         println!("{total} unread. Once handled:");
                     }
                     println!("  agent-msg-bus ack {addr} {last}");
+                }
+            })
+            .map_err(Into::into),
+        Cmd::Read { addr, drained: true, limit, .. } => c
+            .read_drained(addr, *limit)
+            .map(|msgs| {
+                if msgs.is_empty() {
+                    println!("nothing was drained from {addr}");
+                }
+                for m in msgs {
+                    print_message(&m);
                 }
             })
             .map_err(Into::into),

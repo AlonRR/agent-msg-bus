@@ -397,6 +397,20 @@ impl Client {
             .map_err(|e| ClientError::Http(e.to_string()))
     }
 
+    /// Every copy the broker made when it drained `addr`'s mail into its repo mailbox, acked or not,
+    /// with who handled each. Refuses a reply that does not confirm the flag was honoured: a broker
+    /// without the drain ignores `drained=1` and returns the log, which is not this.
+    pub fn read_drained(&self, addr: &str, limit: usize) -> Result<Vec<crate::store::Message>, ClientError> {
+        let v = self.get(&format!("/messages?addr={}&limit={}&drained=1", urlencode(addr), limit))?;
+        if v.get("drained") != Some(&serde_json::Value::Bool(true)) {
+            return Err(ClientError::Http(
+                "this broker does not list drained copies (it predates the drain): upgrade it".into(),
+            ));
+        }
+        serde_json::from_value(v.get("messages").cloned().unwrap_or_default())
+            .map_err(|e| ClientError::Http(e.to_string()))
+    }
+
     /// What the cursor says is pending, oldest first, and how many are pending in total.
     ///
     /// Refuses a reply that does not confirm the flag was honoured: a broker older than 0.4.23

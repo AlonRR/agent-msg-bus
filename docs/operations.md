@@ -83,6 +83,26 @@ mail addressed to it, or subscribes to it.
   either: `peers`, `read`, `orphans` and `prune` work with any valid token, as before.
 - With `--insecure-no-auth` there are no tokens, so nothing is bound.
 
+### Draining a gone session's mail (`--drain-after`)
+
+`serve --drain-after 30m` turns the drain on; without the flag nothing drains (`--drain-after` with
+no value means 30m). A session address that subscribed as a member of its repo mailbox, and has had
+no live connection for the grace, has its unread mail copied into the repo mailbox and its name
+aliased to it (`docs/session-mailboxes.md`, "The drain"). The broker logs a `drain:` line for each.
+
+- **The clock is wall time kept in the database**, set when the last connection on an address goes
+  (a close, or the 150 s silence watchdog), so a restart keeps it. An address that was connected
+  when the broker died has no time on record; its clock starts at the first sweep after the restart.
+- **The sweep looks every half grace, at most once a minute.** It compares wall-clock times, not
+  `Instant`, so a machine that slept drains what is due when it wakes.
+- **Only a session address drains**: `<repo>.<8 lower-case hex digits>`, subscribed with
+  `member_of=<repo>`. A pinned name (`<repo>.<role>`) and the repo address never get a clock.
+  The broker logs a line when a subscriber names a repo it is not a session address of.
+- **Turning it off again** stops new drains; an address already drained stays aliased to its repo
+  until it subscribes again.
+- **Schema.** Four columns on `messages` (`drained_from`, `original_id`, `handled_by`, `handled_at`)
+  and a `drainable` table, added in place on an existing database.
+
 ### systemd, and the hardening trap
 
 Standard hardening is correct here, with one caveat that will cost you an afternoon:

@@ -139,11 +139,16 @@ impl Hub {
 
     /// Release `addr`, but only if this connection is still the occupant. A socket that was
     /// force-displaced must not evict its replacement on the way out.
-    pub fn release(&self, addr: &str, id: ConnId) {
+    ///
+    /// Returns whether it was: `true` means the address now has no socket, so a caller that keeps a
+    /// disconnect time starts its clock; `false` means another socket holds it.
+    pub fn release(&self, addr: &str, id: ConnId) -> bool {
         let mut conns = self.conns.lock().unwrap();
         if conns.get(addr).map(|c| c.id == id).unwrap_or(false) {
             conns.remove(addr);
+            return true;
         }
+        false
     }
 
     pub fn live(&self) -> Vec<String> {

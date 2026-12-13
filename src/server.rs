@@ -273,19 +273,27 @@ fn default_kind() -> String {
     "fyi".into()
 }
 
-/// A refusal for a request that claims to be the broker's receipt address, or sends the kind only
-/// the broker may send. Answered before the token binding, so the reason named is the real one in
-/// every binding mode: warn mode lets a mismatched sender through, and this must not be let through.
+/// A refusal for a request that claims to be one of the broker's own addresses (`broker/receipt`,
+/// `broker/drain`), or sends a kind only the broker may send (`receipt`, `drained`). Answered before
+/// the token binding, so the reason named is the real one in every binding mode: warn mode lets a
+/// mismatched sender through, and this must not be let through.
 fn forged_receipt(from: &str, kind: &str) -> Option<Response> {
-    if from == crate::store::RECEIPT_FROM {
+    if from == crate::store::RECEIPT_FROM || from == crate::store::DRAIN_FROM {
+        let what = if from == crate::store::DRAIN_FROM { "drained notices" } else { "delivery receipts" };
         return Some(forbidden(&format!(
-            "{from} is the broker's own address: delivery receipts come only from the broker, and \
+            "{from} is the broker's own address: {what} come only from the broker, and \
              nothing can send as it"
         )));
     }
     if kind.eq_ignore_ascii_case(crate::store::RECEIPT_KIND) {
         return Some(bad_request(
             "kind `receipt` is reserved for the broker's delivery receipts; pick another kind",
+        ));
+    }
+    if kind.eq_ignore_ascii_case(crate::store::DRAIN_KIND) {
+        return Some(bad_request(
+            "kind `drained` is reserved for the broker's notice to a session whose mail was drained; \
+             pick another kind",
         ));
     }
     None
@@ -736,8 +744,9 @@ async fn cancel_timer(
 pub struct AckBody {
     pub addr: String,
     pub up_to_id: String,
-    /// The acking session's own address. Optional, and only used to leave that session's socket out
-    /// of the `cursor` frames its ack makes: it knows what it acked.
+    /// The acking session's own address. Optional. It leaves that session's socket out of the
+    /// `cursor` frames its ack makes (it knows what it acked), and it is recorded as `handled_by` on
+    /// each drained copy the ack is the first to pass.
     #[serde(default)]
     pub by: Option<String>,
 }
@@ -753,7 +762,9 @@ async fn ack(
         return unauthorized();
     }
     // An ack is cumulative, so acking another machine's mailbox empties it.
-    let warning = match bind(&st, bearer.as_deref(), "ack", &[&b.addr]) {
+    // `by` is recorded on the copies the ack passes and shown to other sessions, so it is bound too.
+    let bound: Vec<&str> = std::iter::once(b.addr.as_str()).chain(b.by.as_deref()).collect();
+    let warning = match bind(&st, bearer.as_deref(), "ack", &bound) {
         Ok(w) => w,
         Err(why) => return forbidden(&why),
     };
@@ -772,7 +783,7 @@ async fn ack(
     }
     let owner = store.mailbox_of(&b.addr).unwrap_or_else(|_| b.addr.clone());
     let before = store.cursor_of(&owner).unwrap_or_default();
-    let receipts = match store.ack(&b.addr, &b.up_to_id) {
+    let receipts = match store.ack_by(&b.addr, &b.up_to_id, b.by.as_deref()) {
         Ok(made) => made,
         Err(e) => return server_error(e),
     };
@@ -1027,6 +1038,16 @@ async fn messages(
         };
     }
 
+    // `drained=1`: every copy the broker made when it drained `addr`'s mail, acked or not. The reply
+    // says `"drained": true` so a client can tell this broker honoured it: an older one ignores the
+    // parameter and returns the log, and the client refuses that.
+    if matches!(q.get("drained").map(|s| s.as_str()), Some("1") | Some("true")) {
+        return match st.store.lock().unwrap().drained_copies(addr, limit) {
+            Ok(v) => Json(serde_json::json!({"messages": v, "drained": true})).into_response(),
+            Err(e) => server_error(e),
+        };
+    }
+
     match st.store.lock().unwrap().history(addr, since, limit) {
         Ok(v) => Json(serde_json::json!({"messages": v})).into_response(),
         Err(e) => server_error(e),
@@ -1114,6 +1135,94 @@ pub fn spawn_sweeper(state: AppState, every_minutes: u64, provisional_hours: i64
             }
         }
     });
+}
+
+/// Drain every session address that has had no live socket for `grace`, at wall-clock time `now`.
+/// Returns the addresses it drained, for the log.
+///
+/// `now` is a parameter so a test can say what time it is. It is wall-clock UTC and compared with
+/// the disconnect times the store holds, never an `Instant`, which keeps counting through a
+/// suspend (docs/plan.md, "`Instant` keeps counting while the machine is suspended"): a broker on
+/// a machine that slept must still drain what is due when it wakes.
+///
+/// The store lock is held from the liveness check to the end of each drain, so a session cannot
+/// reconnect in between: a reconnect that wins the lock first is live and skipped, and one that
+/// loses it takes its name back afterwards. The copies are pushed once the lock is let go, as
+/// `deliver` takes it too.
+pub fn sweep_drains(st: &AppState, now: time::OffsetDateTime, grace: Duration) -> Vec<String> {
+    let cutoff = crate::store::ts_of(now - time::Duration::try_from(grace).unwrap_or(time::Duration::MAX));
+    let mut done = Vec::new();
+    let mut copies = Vec::new();
+    {
+        let store = st.store.lock().unwrap();
+        // An address nobody has a socket on and that has no clock (the broker restarted under it)
+        // starts one now.
+        if let Err(e) = store.stamp_unstamped(now, &|a| st.hub.is_live(a)) {
+            eprintln!("agent-msg-bus: drain: {e}");
+            return done;
+        }
+        let due = match store.drain_due(&cutoff) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("agent-msg-bus: drain: {e}");
+                return done;
+            }
+        };
+        for addr in due {
+            if st.hub.is_live(&addr) {
+                continue;
+            }
+            match store.drain_session(&addr, now) {
+                Ok(made) => {
+                    println!("drain: {addr} gone past the grace; {} unread message(s) moved to its repo mailbox", made.len());
+                    copies.extend(made);
+                    done.push(addr);
+                }
+                Err(e) => eprintln!("agent-msg-bus: could not drain {addr}: {e}"),
+            }
+        }
+    }
+    for c in &copies {
+        deliver(st, c);
+    }
+    done
+}
+
+/// Run `sweep_drains` for the life of the broker, with `grace` as the time a session may be gone.
+///
+/// It looks every half grace, at most once a minute and at least every 100 ms (so a test can use a
+/// grace of a second). `Delay`, so a machine that slept does not get a burst of catch-up ticks: one
+/// look after waking is what is needed, and it compares wall-clock times.
+pub fn spawn_drainer(state: AppState, grace: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let every = (grace / 2).clamp(Duration::from_millis(100), Duration::from_secs(60));
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            sweep_drains(&state, time::OffsetDateTime::now_utc(), grace);
+        }
+    })
+}
+
+/// Parse a length of time written `<number><unit>`, the unit one of `ms`, `s`, `m`, `h`: `90s`,
+/// `30m`, `2h`. A bare number is refused, since it does not say what it counts, and so is zero.
+pub fn parse_duration(s: &str) -> Result<Duration, String> {
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: u64 = num.parse().map_err(|_| format!("`{s}` is not a time: write a whole number and a unit, like 30m, 90s, 2h or 1500ms"))?;
+    let d = match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n.saturating_mul(60)),
+        "h" => Duration::from_secs(n.saturating_mul(3600)),
+        "" => return Err(format!("`{s}` has no unit: write {s}s, {s}m or {s}h")),
+        other => return Err(format!("`{other}` is not a unit of time here: use ms, s, m or h")),
+    };
+    if d.is_zero() {
+        return Err("a time of zero would drain a session the moment it disconnected".into());
+    }
+    Ok(d)
 }
 
 /// Mail addressed to something no registration answers to — storage with no owner.
@@ -1700,6 +1809,23 @@ async fn sub(
     // can bind a fallback name nobody registered.
     {
         let store = st.store.lock().unwrap();
+        // A session that was drained takes its name back, before its backlog is read: the alias
+        // goes, and the replay that follows delivers the `drained` notice stored here.
+        match store.take_back(&p.addr, time::OffsetDateTime::now_utc()) {
+            Ok(Some(n)) => eprintln!("agent-msg-bus: {} is back after a drain; sent it notice {}", p.addr, n.id),
+            Ok(None) => {}
+            Err(e) => eprintln!("agent-msg-bus: could not take {} back from a drain: {e}", p.addr),
+        }
+        // Remembered so the address can drain later, and its clock stopped: it is connected.
+        if let Err(e) = store.note_subscription(&p.addr, member_of.as_deref()) {
+            eprintln!("agent-msg-bus: could not note the subscription of {}: {e}", p.addr);
+        }
+        if let Some(m) = member_of.as_deref().filter(|m| *m != p.addr && !crate::store::is_session_address_of(&p.addr, m)) {
+            eprintln!(
+                "agent-msg-bus: {} is a member of {m} but is not named {m}.<8 hex digits>, so its mail will never drain",
+                p.addr
+            );
+        }
         let machine = p.addr.split('/').next().unwrap_or_default().to_string();
         if let Err(e) = store.ensure_registered(&p.addr, &machine) {
             eprintln!("agent-msg-bus: could not register {}: {e}", p.addr);
@@ -1762,7 +1888,7 @@ async fn drive(
         // looking identical to a fresh duplicate. Saying "you have seen this and never acked it"
         // turns a silent repeat into a signal.
         if send_msg(&mut tx, &m, true, named(mailbox).as_deref()).await.is_err() {
-            st.hub.release(&addr, conn_id);
+            socket_gone(&st, &addr, conn_id);
             return;
         }
     }
@@ -1815,7 +1941,18 @@ async fn drive(
             reason: "going away".into(),
         })))
         .await;
-    st.hub.release(&addr, conn_id);
+    socket_gone(&st, &addr, conn_id);
+}
+
+/// A socket's last act: give its address back, and, if that left the address with no socket at all,
+/// start the drain clock in wall time. A socket displaced by a forced claim frees nothing, so it
+/// does not start one.
+fn socket_gone(st: &AppState, addr: &str, conn_id: crate::hub::ConnId) {
+    if st.hub.release(addr, conn_id) {
+        if let Err(e) = st.store.lock().unwrap().note_disconnect(addr, time::OffsetDateTime::now_utc()) {
+            eprintln!("agent-msg-bus: could not record the disconnect of {addr}: {e}");
+        }
+    }
 }
 
 async fn send_msg(

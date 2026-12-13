@@ -34,6 +34,20 @@ explicitly not part of it and can change in a patch.
   The membership lives on the connection only; nothing is stored.
 - `watch --member-of <addr>`, which passes the parameter, and the relay passes it upstream.
   A broker without membership ignores it.
+- **Drain a gone session's mail into its repo mailbox** (design: `docs/session-mailboxes.md`,
+  increment 2). Behind `serve --drain-after [<time>]` (30m with no value), off by default. A session
+  address (`<repo>.<8 hex>`) that subscribed with `member_of` and has had no connection for the
+  grace has its unread mail re-filed to the repo address as new messages (`drained_from`,
+  `original_id`), its cursor moved past them, and its name aliased to the repo mailbox, in one
+  transaction. It does not use `migrate`, so the repo cursor never moves back. The disconnect time is
+  wall-clock UTC in the store (a new `drainable` table), so a restart keeps it.
+- A `/sub` for a drained address takes the name back and stores one `drained` notice from
+  `broker/drain`, listing each copy as unread or handled. `/ack` with `by` records `handled_by` and
+  `handled_at` on the drained copies it passes. `withdraw`, `send --replaces` and `status` follow an
+  original id to its copy. `read` shows `drained from`; `read <addr> --drained` lists every copy.
+  `/messages` takes `drained=1`. The new message fields appear only when set.
+- `broker/drain` and kind `drained` are refused as a sender and a kind on `/send`, `/replace` and
+  `/timer`, as the receipt address and kind are. `/ack` now binds `by` to the token's machine too.
 
 ## [0.4.43] — 2026-12-13
 
