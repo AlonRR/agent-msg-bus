@@ -7,6 +7,9 @@
 
 #![allow(dead_code)]
 
+pub mod scratch;
+pub use scratch::scratch;
+
 use agent_msg_bus::server::{app, AppState};
 use axum::routing::get;
 use axum::{Json, Router};

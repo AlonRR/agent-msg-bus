@@ -5,6 +5,8 @@
 //! The sweep is driven directly with an injected wall-clock time, so no test waits out a grace. The
 //! one test that does wait runs the real `serve` with a one second grace and polls for the result.
 
+mod common;
+
 use agent_msg_bus::client::{urlencode, Client};
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::server::{app, parse_duration, sweep_drains, AppState};
@@ -49,7 +51,7 @@ impl Harness {
 
 fn scratch(tag: &str) -> std::path::PathBuf {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-drain-{tag}-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-drain-{tag}-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("tokens.json"), format!(r#"{{"machine-a":"{TOKEN}"}}"#)).unwrap();

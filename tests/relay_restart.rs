@@ -6,6 +6,8 @@
 //! crate's version, is newer than it. The check interval and the quiet period are shortened by
 //! environment; nothing else about the path differs from production.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::server::{app, AppState};
@@ -23,7 +25,7 @@ const OLD: &str = "0.0.1";
 const TOKEN: &str = "relay-restart-token";
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("amb-relayrestart-{}-{name}", std::process::id()));
+    let d = common::scratch(&format!("amb-relayrestart-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d); // never inherit an earlier run's files
     std::fs::create_dir_all(&d).unwrap();
     d

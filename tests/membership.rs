@@ -5,6 +5,8 @@
 //! repo mailbox's mail as well, over the one connection. These pin what only the wire shows: who is
 //! pushed what, which mailbox each frame names, what replay carries, and the cursor frame.
 
+mod common;
+
 use agent_msg_bus::client::{urlencode, Client};
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::server::{app, AppState};
@@ -42,7 +44,7 @@ impl Harness {
 
 async fn start() -> Harness {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-member-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-member-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = dir.join("tokens.json");

@@ -5,13 +5,15 @@
 //! with the token in its query whatever the scheme: one that could not connect to a TLS port, and
 //! that would have put the token in that log had anyone used it. Found by a peer on 0.4.26.
 
+mod common;
+
 use std::process::{Command, Output};
 
 const TOKEN: &str = "sub-url-test-token-41c9";
 
 /// Runs `sub-url` with no config file in reach, so only the flags given here count.
 fn sub_url(broker: &str) -> Output {
-    let home = std::env::temp_dir().join(format!("amb-sub-url-{}", std::process::id()));
+    let home = common::scratch(&format!("amb-sub-url-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     Command::new(env!("CARGO_BIN_EXE_agent-msg-bus"))
         .args(["--url", broker, "--token", TOKEN, "sub-url", "machine-a/thing"])

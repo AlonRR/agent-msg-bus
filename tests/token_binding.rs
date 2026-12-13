@@ -11,6 +11,8 @@
 //! one exception is the pending routes, which list a whole machine's waiting mail: asking for another
 //! machine's follows the binding (D27 (b), 15 Nov 2026).
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Binding, Hub};
 use agent_msg_bus::server::{app, AppState};
@@ -28,7 +30,7 @@ struct Rig {
 
 fn tokens_file() -> std::path::PathBuf {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-bind-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-bind-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = dir.join("tokens.json");
@@ -291,7 +293,7 @@ async fn in_warn_mode_joining_another_machines_repo_mailbox_still_connects() {
 #[tokio::test(flavor = "multi_thread")]
 async fn with_auth_disabled_nothing_is_bound() {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-bind-open-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-bind-open-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(&dir).unwrap();
     let r = serve(Auth::disabled().with_binding(Binding::Enforce), dir.join("bus.db")).await;

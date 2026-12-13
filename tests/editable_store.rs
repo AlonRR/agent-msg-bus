@@ -5,6 +5,8 @@
 //! mailbox cursor reaches it. After that the recipient may already have acted on it, and quietly
 //! rewriting what they acted on would be worse than refusing.
 
+mod common;
+
 use agent_msg_bus::store::{NewMessage, Refusal, Registration, State, Store, RECEIPT_FROM};
 
 fn store() -> Store {
@@ -371,7 +373,7 @@ fn a_receipt_is_not_itself_receipted() {
 /// A database from before these columns existed: opened, upgraded in place, and still readable.
 #[test]
 fn a_database_from_before_the_columns_existed_is_upgraded_in_place() {
-    let dir = std::env::temp_dir().join(format!("amb-editable-old-{}", std::process::id()));
+    let dir = common::scratch(&format!("amb-editable-old-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("old.db");
     let _ = std::fs::remove_file(&path);

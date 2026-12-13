@@ -10,6 +10,8 @@
 //! "release asset" is a copy of the real test binary, which really reports the crate's version, so
 //! the tag the fake release carries is `v` + that version and `--version` of the download matches.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -30,7 +32,7 @@ fn asset_name() -> &'static str {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("amb-autoupdate-{}-{name}", std::process::id()));
+    let d = common::scratch(&format!("amb-autoupdate-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d); // never inherit an earlier run's files
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -84,10 +86,18 @@ fn unique() -> usize {
     N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The throwaway keys, made once per test thread: their directory goes when the thread does, so a
+/// process-wide copy would be pulled from under every test still running.
 fn keys() -> &'static Keys {
-    static K: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
-    K.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("amb-autoupdate-keys-{}", std::process::id()));
+    thread_local! {
+        static K: &'static Keys = Box::leak(Box::new(make_keys()));
+    }
+    K.with(|k| *k)
+}
+
+fn make_keys() -> Keys {
+    {
+        let dir = common::scratch(&format!("amb-autoupdate-keys-{}-{}", std::process::id(), unique()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let make = |name: &str| {
@@ -106,7 +116,7 @@ fn keys() -> &'static Keys {
         let signers = dir.join("allowed_signers");
         std::fs::write(&signers, format!("{SIGNER_PRINCIPAL} namespaces=\"git\" {}", public.trim())).unwrap();
         Keys { signers, trusted, other }
-    })
+    }
 }
 
 /// What `git tag -s` would have signed: the tag object without its signature.
@@ -115,7 +125,9 @@ fn tag_payload(tag: &str, commit: &str) -> String {
 }
 
 fn sign(key: &Path, payload: &str) -> String {
-    let f = std::env::temp_dir().join(format!("amb-autoupdate-payload-{}-{}", std::process::id(), unique()));
+    let name = format!("amb-autoupdate-payload-{}-{}", std::process::id(), unique());
+    let f = common::scratch(&name);
+    common::scratch(&format!("{name}.sig")); // ssh-keygen writes the signature beside the payload
     std::fs::write(&f, payload).unwrap();
     let st = Command::new("ssh-keygen").args(["-Y", "sign", "-n", "git", "-f"]).arg(key).arg(&f).output().unwrap();
     assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
@@ -154,7 +166,7 @@ enum Gh {
 }
 
 fn make_gh(spec: &Spec) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("amb-autoupdate-gh-{}-{}", std::process::id(), unique()));
+    let dir = common::scratch(&format!("amb-autoupdate-gh-{}-{}", std::process::id(), unique()));
     std::fs::create_dir_all(&dir).unwrap();
     let attested = if spec.gh == Gh::AttestsOtherCommit { OTHER_COMMIT } else { COMMIT };
     let out = serde_json::json!([{ "verificationResult": { "signature": { "certificate": {
@@ -707,6 +719,10 @@ fn the_session_start_hook_starts_the_update_detached_and_does_not_wait_for_it() 
         std::fs::read(&to).map(|b| b == spec.asset).unwrap_or(false)
     });
     assert!(d.join("auto-update.stamp").exists());
+    // The detached process is still writing its log and dropping its lock; leave it a quiet directory.
+    wait_for(Duration::from_secs(60), "the detached update to finish its log and release its lock", || {
+        d.join("self-update.log").exists() && !d.join("auto-update.lock").exists()
+    });
 }
 
 // ---- clients never get ahead of the broker on a minor version ------------------------------------

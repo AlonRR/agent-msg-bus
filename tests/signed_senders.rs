@@ -5,6 +5,8 @@
 //! the mark, and that the keys come from the operator's file alone. Every key here is made when
 //! the test runs; none is committed.
 
+mod common;
+
 use agent_msg_bus::hub::{Auth, Binding, Hub};
 use agent_msg_bus::server::{app, AppState};
 use agent_msg_bus::sign::{self, Fields, Signers};
@@ -36,7 +38,7 @@ async fn broker() -> Broker {
 
 async fn broker_with(keyed: Option<&SigningKey>) -> Broker {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-signed-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-signed-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(dir.join("home")).unwrap();
     let tokens = dir.join("tokens.json");

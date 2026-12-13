@@ -320,7 +320,7 @@ mod tests {
     const V051_COMMIT: &str = "07f400b86f2423c97f811203cf349c8a99e163f8";
 
     fn tmp(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("amb-provenance-unit-{}-{name}", std::process::id()));
+        let d = crate::scratch::scratch(&format!("amb-provenance-unit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

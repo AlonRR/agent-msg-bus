@@ -17,3 +17,8 @@ pub mod store;
 pub mod tls;
 pub mod update;
 pub mod watch;
+
+/// Self-removing temp paths for the unit tests; the same file the integration tests include.
+#[cfg(test)]
+#[path = "../tests/common/scratch.rs"]
+mod scratch;

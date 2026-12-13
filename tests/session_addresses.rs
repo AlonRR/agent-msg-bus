@@ -52,7 +52,7 @@ async fn rig(version: &'static str) -> Rig {
 /// `/sub` it is asked for, in `subs`, and refuses it, which is enough to see what `watch` asked for.
 async fn rig_with_relay(version: &'static str, relay_health: Option<serde_json::Value>) -> Rig {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-sessaddr-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-sessaddr-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     let home = dir.join("home");
     let cwd = dir.join("thing");

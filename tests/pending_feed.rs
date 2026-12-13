@@ -4,6 +4,8 @@
 //! that mail needing a session arrived for one of the machine's addresses. It never reads the mail,
 //! so the feed carries metadata only, and holding it must change nothing for the mailbox's owner.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::server::{app, AppState};
@@ -25,7 +27,7 @@ struct Broker {
 
 async fn broker() -> Broker {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-feed-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-feed-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -221,7 +223,7 @@ async fn watch_pending_against_a_broker_without_the_route_names_the_version() {
     tokio::spawn(async move {
         axum::serve(listener, axum::Router::new()).await.unwrap();
     });
-    let home = std::env::temp_dir().join(format!("amb-feed-old-{}", std::process::id()));
+    let home = common::scratch(&format!("amb-feed-old-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let out = blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_agent-msg-bus"))

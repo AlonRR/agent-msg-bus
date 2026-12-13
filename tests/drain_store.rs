@@ -5,6 +5,8 @@
 //! move the repo cursor back and replay the repo mailbox's whole acked history. These pin what the
 //! drain does instead, one transaction at a time.
 
+mod common;
+
 use agent_msg_bus::store::{
     is_session_address_of, NewMessage, Refusal, Registration, State, Store, DRAIN_FROM, DRAIN_KIND,
 };
@@ -132,7 +134,7 @@ fn an_address_is_due_only_once_its_grace_has_passed() {
 
 #[test]
 fn the_clock_survives_a_broker_restart() {
-    let dir = std::env::temp_dir().join(format!("amb-drain-restart-{}", std::process::id()));
+    let dir = common::scratch(&format!("amb-drain-restart-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("bus.db");
@@ -543,7 +545,7 @@ fn an_original_older_than_the_repo_cursor_is_still_receipted_through_its_copy() 
 #[test]
 fn a_receipt_already_sent_for_the_original_is_not_sent_again_for_its_copy() {
     // A file database, so the test can mark the original as already receipted from outside.
-    let dir = std::env::temp_dir().join(format!("amb-drain-receipt-{}", std::process::id()));
+    let dir = common::scratch(&format!("amb-drain-receipt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("bus.db");
@@ -604,7 +606,7 @@ fn the_new_fields_are_absent_from_the_json_of_an_ordinary_message() {
 
 #[test]
 fn a_database_from_before_the_drain_upgrades_in_place() {
-    let dir = std::env::temp_dir().join(format!("amb-drain-upgrade-{}", std::process::id()));
+    let dir = common::scratch(&format!("amb-drain-upgrade-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("old.db");

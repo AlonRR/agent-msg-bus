@@ -5,6 +5,8 @@
 //! logic (multiplexing, lazy upstream, one-subscriber-per-address), not the guard itself, which is
 //! Monitor's behaviour and not ours to test.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::relay::RelayState;
@@ -27,7 +29,7 @@ struct Rig {
 
 async fn start() -> Rig {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-relay-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-relay-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = dir.join("tokens.json");

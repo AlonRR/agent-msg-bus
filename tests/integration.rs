@@ -4,6 +4,8 @@
 //! the store directly. The store's own invariants are unit-tested in `src/store.rs`; what is tested
 //! here is everything that sits between the store and a session, which is where the old bus failed.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::server::{app, AppState};
@@ -43,7 +45,7 @@ impl Harness {
 
 async fn start() -> Harness {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-it-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-it-{}-{}", std::process::id(), n));
     // A directory of an earlier run with the same pid and counter would hand this test its rows.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

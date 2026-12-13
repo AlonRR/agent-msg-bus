@@ -33,7 +33,7 @@ async fn broker() -> Broker {
 /// (which crosses the session-address gate at the 0.5.0 release).
 async fn broker_reporting(version: &'static str) -> Broker {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-json-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-json-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();

@@ -5,6 +5,8 @@
 //! far-future one has not and a near one has: a broker upgrade waits for every test passing, and a
 //! timing-tight test on a loaded build machine would block it for nothing.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::server::{app, fire_timers, start_timers, AppState};
@@ -27,7 +29,7 @@ struct Rig {
 
 fn scratch() -> PathBuf {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-timers-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-timers-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("home")).unwrap();
     std::fs::write(dir.join("tokens.json"), format!(r#"{{"machine-a":"{TOKEN}"}}"#)).unwrap();

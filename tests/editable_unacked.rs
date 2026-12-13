@@ -4,6 +4,8 @@
 //! binding lets act for which address, the status each refusal travels as, the JSON a program
 //! reads, and that nothing a sender takes back is still delivered.
 
+mod common;
+
 use agent_msg_bus::hub::{Auth, Binding, Hub};
 use agent_msg_bus::server::{app, AppState};
 use agent_msg_bus::store::Store;
@@ -23,7 +25,7 @@ struct Broker {
 
 async fn broker(mode: Binding) -> Broker {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-editable-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-editable-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();

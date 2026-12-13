@@ -22,6 +22,9 @@ done
 
 PASS=0
 FAIL=0
+T=""
+# A host's directory is removed by done_host; this covers a run that stops before it gets there.
+trap '[ -z "$T" ] || rm -rf "$T"' EXIT
 check() { # check <what is being claimed> <command...>
   if "${@:2}"; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "  FAIL: $1"; fi
 }

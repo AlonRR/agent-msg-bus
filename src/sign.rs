@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn the_keys_file_loads_and_a_bad_entry_names_its_address() {
-        let dir = std::env::temp_dir().join(format!("amb-sign-keys-{}", std::process::id()));
+        let dir = crate::scratch::scratch(&format!("amb-sign-keys-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let key = new_key().unwrap();
         let good = dir.join("good.json");
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_private_key_file_round_trips() {
-        let dir = std::env::temp_dir().join(format!("amb-sign-priv-{}", std::process::id()));
+        let dir = crate::scratch::scratch(&format!("amb-sign-priv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let key = new_key().unwrap();
         let p = dir.join("k");

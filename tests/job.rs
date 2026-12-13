@@ -5,6 +5,8 @@
 //! session asked about, without a Monitor re-armed every 30 minutes. These tests run a real child
 //! process against a real broker and read what the recipient's mailbox holds afterwards.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::server::{app, AppState};
@@ -25,7 +27,7 @@ struct Env {
 /// A scratch folder with a config naming the machine `machine-a`, as an installed client has.
 fn env() -> Env {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-job-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-job-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     let home = dir.join("home");
     std::fs::create_dir_all(home.join(".agent-msg-bus")).unwrap();

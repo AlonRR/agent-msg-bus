@@ -7,6 +7,8 @@
 //! WebSocket) get through it once that root is named in `ca_file`; that neither leg gets through
 //! without it, and says why; and that the token never appears in a request line the front sees.
 
+mod common;
+
 use agent_msg_bus::client::Client;
 use agent_msg_bus::hub::{Auth, Hub};
 use agent_msg_bus::relay::RelayState;
@@ -62,7 +64,7 @@ fn private_root_and_leaf() -> (String, rustls::ServerConfig) {
 
 async fn start() -> Front {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("amb-tls-it-{}-{}", std::process::id(), n));
+    let dir = common::scratch(&format!("amb-tls-it-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = dir.join("tokens.json");

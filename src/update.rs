@@ -547,7 +547,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("amb-update-{}-{name}", std::process::id()));
+        let d = crate::scratch::scratch(&format!("amb-update-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d); // never inherit an earlier run's files
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -878,7 +878,7 @@ mod tidy_tests {
     use std::path::{Path, PathBuf};
 
     fn fresh(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("amb-tidy-{}-{name}", std::process::id()));
+        let d = crate::scratch::scratch(&format!("amb-tidy-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -956,7 +956,7 @@ mod tidy_dry_run_tests {
     /// keep 0.4.23, 0.4.22 and 0.4.21; the real run kept 0.4.24, 0.4.23 and 0.4.22.
     #[test]
     fn a_dry_run_counts_the_build_the_swap_itself_would_set_aside() {
-        let d = std::env::temp_dir().join(format!("amb-tidy-{}-incoming", std::process::id()));
+        let d = crate::scratch::scratch(&format!("amb-tidy-{}-incoming", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let to = d.join("amb.exe");

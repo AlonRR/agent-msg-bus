@@ -88,7 +88,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str, contents: &[u8]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("amb-tls-{}-{name}", std::process::id()));
+        let dir = crate::scratch::scratch(&format!("amb-tls-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("ca.pem");
         std::fs::write(&p, contents).unwrap();

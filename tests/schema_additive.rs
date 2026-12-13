@@ -10,6 +10,8 @@
 //! INSERT can leave out. The check that the PREVIOUS RELEASE's binary opens a new database and does a
 //! round trip runs in CI (.github/workflows/ci.yml, job `downgrade`).
 
+mod common;
+
 use agent_msg_bus::store::{NewMessage, Store};
 use rusqlite::Connection;
 
@@ -33,7 +35,7 @@ fn open_path_sql() -> String {
 }
 
 fn temp_db(name: &str) -> String {
-    let d = std::env::temp_dir().join(format!("amb-schema-{}-{name}", std::process::id()));
+    let d = common::scratch(&format!("amb-schema-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d.join("bus.db").to_string_lossy().into_owned()

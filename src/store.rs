@@ -2260,7 +2260,7 @@ mod tests {
     #[test]
     fn concurrent_sends_lose_nothing() {
         use std::sync::Arc;
-        let dir = std::env::temp_dir().join(format!("amb-test-{}", std::process::id()));
+        let dir = crate::scratch::scratch(&format!("amb-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("concurrent.db");
         let _ = std::fs::remove_file(&path);
