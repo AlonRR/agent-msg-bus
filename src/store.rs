@@ -658,6 +658,35 @@ impl Store {
         Ok(())
     }
 
+    /// `addr` did something at `now` with no socket held: registered, read or acked. The clock of a
+    /// session address that only polls runs from its last such act, so the stamp is moved to `now`.
+    ///
+    /// With `repo` (a registration that named it), `addr` becomes drainable to it if it is that
+    /// repo's session address, so a session that never subscribes still drains. Without it, only an
+    /// address that is already drainable is touched, and a drained one is left alone (it takes its
+    /// name back on return, not on a read). The caller does not call this for an address with a live
+    /// socket: that holds it open.
+    pub fn note_activity(&self, addr: &str, repo: Option<&str>, now: time::OffsetDateTime) -> Result<()> {
+        let at = ts_of(now);
+        match repo.filter(|r| is_session_address_of(addr, r)) {
+            Some(repo) => {
+                self.conn.execute(
+                    "INSERT INTO drainable(addr, repo, disconnected_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(addr) DO UPDATE SET repo = ?2, disconnected_at = ?3
+                       WHERE drained_at IS NULL",
+                    params![addr, repo, at],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "UPDATE drainable SET disconnected_at = ?2 WHERE addr = ?1 AND drained_at IS NULL",
+                    params![addr, at],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// The last socket of `addr` went at `now` (wall clock). Starts its clock.
     pub fn note_disconnect(&self, addr: &str, now: time::OffsetDateTime) -> Result<()> {
         self.conn.execute(

@@ -217,6 +217,18 @@ pub struct RegisterBody {
     pub pid: i64,
 }
 
+/// `addr` registered, read or acked: that is activity, and a session address with no socket drains
+/// from its last. A live socket holds the address open, so nothing is stamped for one. Best effort:
+/// a store error here must never fail the request that caused it.
+fn note_activity(st: &AppState, addr: &str, repo: Option<&str>) {
+    if st.hub.is_live(addr) {
+        return;
+    }
+    if let Err(e) = st.store.lock().unwrap().note_activity(addr, repo, time::OffsetDateTime::now_utc()) {
+        eprintln!("agent-msg-bus: could not note activity of {addr}: {e}");
+    }
+}
+
 async fn register(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -240,8 +252,25 @@ async fn register(
         cwd: b.cwd,
         pid: b.pid,
     };
-    match st.store.lock().unwrap().register(&reg) {
-        Ok(()) => reply(serde_json::json!({"addr": b.addr}), warning),
+    let registered = st.store.lock().unwrap().register(&reg);
+    match registered {
+        Ok(()) => {
+            // The hook registers a session address with its repo's name. That is how the broker
+            // learns it belongs to a repo, so it can drain though it never subscribes. A returning
+            // session takes its name back, as a subscribing one does. A registration that does not
+            // name the repo (an older client, a pin) makes nothing drainable.
+            let repo = crate::hook::repo_of_session_address(&reg.addr)
+                .filter(|r| r.split_once('/').is_some_and(|(_, name)| !reg.repo.is_empty() && name == reg.repo));
+            if let Some(r) = &repo {
+                if let Err(e) = st.store.lock().unwrap().take_back(&reg.addr, time::OffsetDateTime::now_utc()) {
+                    eprintln!("agent-msg-bus: could not take {} back from a drain: {e}", reg.addr);
+                }
+                note_activity(&st, &reg.addr, Some(r));
+            } else {
+                note_activity(&st, &reg.addr, None);
+            }
+            reply(serde_json::json!({"addr": b.addr}), warning)
+        }
         Err(e) => server_error(e),
     }
 }
@@ -773,6 +802,7 @@ async fn ack(
     if let Some(why) = crate::store::cursor_refusal(&b.addr, &b.up_to_id) {
         return bad_request(&why);
     }
+    note_activity(&st, &b.addr, None);
     let store = st.store.lock().unwrap();
     // Separate status from the malformed-cursor case: a client can tell "I sent nonsense" from
     // "that mailbox does not exist", and the second is the one that means a typo'd address.
@@ -1002,6 +1032,7 @@ async fn messages(
                 .into_response();
         }
     }
+    note_activity(&st, addr, None);
     let since = q.get("since").map(|s| s.as_str());
     let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
 

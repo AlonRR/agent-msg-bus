@@ -72,12 +72,24 @@ async fn start_in(dir: &std::path::Path) -> Harness {
     Harness { base: format!("http://127.0.0.1:{port}"), state, dir: dir.to_path_buf() }
 }
 
+/// Every address registered with no repo name, as a client before 0.5.0 does it: nothing is
+/// drainable until a socket subscribes as a member, which is what the tests of that path want.
 async fn start() -> Harness {
+    start_registered_as("").await
+}
+
+/// Every address registered with the repo's name, as the 0.5.0 hook does it: the session addresses
+/// are drainable without ever subscribing.
+async fn start_with_repo() -> Harness {
+    start_registered_as("repo").await
+}
+
+async fn start_registered_as(repo: &'static str) -> Harness {
     let h = start_in(&scratch("b")).await;
     let c = h.client();
     blocking(move || {
         for (i, a) in [REPO, S1, S2, SENDER].iter().enumerate() {
-            c.register(a, &format!("s{i}"), "machine-a", "repo", "/x", i as i64).unwrap();
+            c.register(a, &format!("s{i}"), "machine-a", repo, "/x", i as i64).unwrap();
         }
     })
     .await;
@@ -529,4 +541,108 @@ async fn the_real_serve_drains_with_the_flag_using_a_clock_from_before_it_starte
     assert_eq!(copies.len(), 1, "{copies:?}");
     assert_eq!(copies[0].subject, "left behind");
     assert_eq!(copies[0].drained_from.as_deref(), Some(S1));
+}
+
+// ---- a session that only polls drains too --------------------------------------------------------
+//
+// A session address that never holds a `/sub` (the default: sessions do not arm a watch) has no
+// socket to close, so its clock runs from its last activity of any kind: register, read, ack, or a
+// socket closing, whichever is latest. A live socket holds it open. Registering with the repo's name
+// is what makes the address drainable, because that is how the hook says which repo it belongs to.
+
+/// `start()` registers S1 with the repo name `repo`, as the hook does. Nothing subscribed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_address_registered_with_its_repo_is_drainable_without_ever_subscribing() {
+    let h = start_with_repo().await;
+    assert!(h.store().is_drainable(S1).unwrap(), "registered with its repo, never subscribed");
+    assert!(h.store().disconnected_at(S1).unwrap().is_some(), "its clock runs from the register");
+    for not in [REPO, SENDER] {
+        assert!(!h.store().is_drainable(not).unwrap(), "{not} is not a session address");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registration_with_no_repo_or_another_repos_name_makes_nothing_drainable() {
+    let h = start_in(&scratch("noreg")).await;
+    let c = h.client();
+    blocking(move || {
+        c.register(S1, "s", "machine-a", "", "/x", 1).unwrap(); // an older client: no repo
+        c.register(S2, "s", "machine-a", "elsewhere", "/x", 1).unwrap(); // names a different repo
+        c.register("machine-a/repo.review", "s", "machine-a", "repo", "/x", 1).unwrap(); // a pin
+    })
+    .await;
+    for a in [S1, S2, "machine-a/repo.review"] {
+        assert!(!h.store().is_drainable(a).unwrap(), "{a} became drainable");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_only_session_that_reads_and_goes_quiet_past_the_grace_is_drained() {
+    let h = start_with_repo().await;
+    send(&h, S1, "unread").await;
+    let c = h.client();
+    blocking(move || c.read_unread(S1, 10).unwrap()).await; // its last act, and it never acks
+
+    assert!(sweep_drains(&h.state, later(Duration::from_secs(10 * 60)), GRACE).is_empty(), "inside the grace");
+    let done = sweep_drains(&h.state, later(Duration::from_secs(31 * 60)), GRACE);
+    assert!(done.contains(&S1.to_string()), "{done:?}");
+    assert_eq!(h.store().mailbox_of(S1).unwrap(), REPO);
+    let (unread, _) = h.client().read_unread(REPO, 10).unwrap();
+    assert_eq!(unread.iter().filter(|m| m.drained_from.as_deref() == Some(S1)).count(), 1);
+}
+
+/// Each read moves the clock to now, so a session that keeps reading is never drained out from under
+/// itself. The stamp is put back an hour first, so a read that did not refresh it would show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reading_acking_and_registering_each_restart_the_clock() {
+    let h = start_with_repo().await;
+    let long_ago = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    for step in ["read", "read --unread", "ack", "register"] {
+        h.store().note_disconnect(S1, long_ago).unwrap();
+        let c = h.client();
+        let id = send(&h, S1, "m").await;
+        match step {
+            "read" => drop(blocking(move || c.read(S1, None, 5).unwrap()).await),
+            "read --unread" => drop(blocking(move || c.read_unread(S1, 5).unwrap()).await),
+            "ack" => blocking(move || c.ack(S1, &id).unwrap()).await,
+            _ => blocking(move || c.register(S1, "s", "machine-a", "repo", "/x", 1).unwrap()).await,
+        }
+        let stamp = h.store().disconnected_at(S1).unwrap().expect("a clock");
+        assert!(stamp > agent_msg_bus::store::ts_of(long_ago), "{step} did not restart the clock: {stamp}");
+        assert!(
+            sweep_drains(&h.state, later(Duration::from_secs(10 * 60)), GRACE).is_empty(),
+            "{step}: drained inside the grace"
+        );
+    }
+}
+
+/// A live socket holds the address open: activity on it starts no clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_socket_holds_the_session_open_whatever_else_it_does() {
+    let h = start_with_repo().await;
+    let _s = connect(&h, S1, Some(REPO)).await;
+    until("S1 to be connected", || h.store().disconnected_at(S1).unwrap().is_none()).await;
+    let c = h.client();
+    blocking(move || {
+        c.read_unread(S1, 5).unwrap();
+        c.read(S1, None, 5).unwrap();
+    })
+    .await;
+    assert_eq!(h.store().disconnected_at(S1).unwrap(), None, "activity on a live address stamped a clock");
+    let done = sweep_drains(&h.state, later(Duration::from_secs(90 * 60)), GRACE);
+    assert!(!done.contains(&S1.to_string()), "a live session was drained: {done:?}");
+}
+
+/// A returning read-only session registers again: it takes its name back, as a subscribing one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_only_session_returning_after_a_drain_takes_its_name_back() {
+    let h = start_with_repo().await;
+    send(&h, S1, "while away").await;
+    sweep_drains(&h.state, later(Duration::from_secs(31 * 60)), GRACE);
+    assert_eq!(h.store().mailbox_of(S1).unwrap(), REPO);
+    let c = h.client();
+    blocking(move || c.register(S1, "s", "machine-a", "repo", "/x", 1).unwrap()).await;
+    assert_eq!(h.store().mailbox_of(S1).unwrap(), S1, "the alias outlived the session's return");
+    let (unread, _) = h.client().read_unread(S1, 10).unwrap();
+    assert!(unread.iter().any(|m| m.kind == "drained"), "no drained notice: {unread:?}");
 }
