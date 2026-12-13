@@ -153,7 +153,7 @@ impl Client {
     }
 
     /// Sign what this client sends that a keyed address needs signed: `/send`, `/replace`,
-    /// `/withdraw` and `/timer`. A request is signed afresh each time, with the time it is made.
+    /// `/withdraw`, `/timer` and `/timer/cancel`. A request is signed afresh each time, with the time it is made.
     pub fn with_signing_key(self, key: ed25519_dalek::SigningKey) -> Client {
         Client { signer: Some(key), ..self }
     }
@@ -533,7 +533,11 @@ impl Client {
 
     /// Drop a timer `addr` set.
     pub fn cancel_timer(&self, addr: &str, id: &str) -> Result<(), ClientError> {
-        timers_route(self.post("/timer/cancel", serde_json::json!({"addr": addr, "id": id})))?;
+        let body = self.signed(
+            serde_json::json!({"addr": addr, "id": id}),
+            &crate::sign::Fields { route: "timer/cancel", from: addr, target: id, ..Default::default() },
+        );
+        timers_route(self.post("/timer/cancel", body))?;
         Ok(())
     }
 

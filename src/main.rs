@@ -37,7 +37,7 @@ struct Cli {
     ca_file: String,
 
     /// Private key file (64 hex characters) to sign with: `send`, `send --replaces`, `withdraw` and
-    /// held sends and reminders are signed, so a broker that holds the matching public key for the
+    /// held sends, reminders and `remind --cancel` are signed, so a broker that holds the matching public key for the
     /// `--from` address marks them verified. Env: AMB_SIGN_KEY. Make one with `key new`.
     #[arg(long, global = true, env = "AMB_SIGN_KEY", value_name = "FILE")]
     sign_key: Option<String>,
@@ -1196,8 +1196,8 @@ async fn serve(
             Ok(signers) => {
                 eprintln!(
                     "agent-msg-bus: signed senders: {} keyed address(es) from {path}. A valid \
-                     signature marks a message `signed_by`; an unsigned request for one is stored \
-                     unmarked.",
+                     signature marks a message `signed_by`; an unsigned request for one is refused \
+                     (403).",
                     signers.len()
                 );
                 auth.with_signers(signers)

@@ -215,16 +215,128 @@ async fn a_signature_without_its_timestamp_or_the_reverse_is_a_bad_request() {
     assert_eq!(c, 400, "{v}");
 }
 
-/// D53 is open: whether an unsigned request for a keyed address is refused or stored without the
-/// mark. This pins what the broker does until the owner decides, and fails the day the one spot in
-/// `server.rs` (`unsigned_for_keyed_address`) is changed, so the change is made on purpose.
+/// D53 (a), decided 13 Dec 2026: unsigned mail claiming a keyed address is refused with a 403
+/// naming the fix, and nothing is stored. This used to assert the old behaviour (stored unmarked);
+/// that is the one existing test changed on purpose.
 #[tokio::test(flavor = "multi_thread")]
-async fn d53_an_unsigned_message_from_a_keyed_address_is_stored_unmarked() {
+async fn d53_an_unsigned_message_from_a_keyed_address_is_refused_and_not_stored() {
     let b = broker().await;
     let (c, v) = post(&b, "/send", unsigned_send(KEYED, "s")).await;
+    assert_eq!(c, 403, "{v}");
+    let e = error_of(&v);
+    assert!(e.contains(KEYED) && e.contains("--sign-key") && e.contains("AMB_SIGN_KEY"), "{e}");
+    assert!(log(&b).await.is_empty(), "a refused request stored nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d53_an_unsigned_message_from_an_unkeyed_address_is_still_accepted_unmarked() {
+    let b = broker().await;
+    let (c, v) = post(&b, "/send", unsigned_send(PLAIN, "s")).await;
     assert_eq!(c, 200, "{v}");
     let m = &log(&b).await[0];
     assert!(m.get("signed_by").is_none(), "{m}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d53_a_signed_message_from_a_keyed_address_is_accepted_with_signed_by() {
+    let b = broker().await;
+    let (c, v) = post(&b, "/send", signed_send(&b.key, KEYED, "s", "b", now())).await;
+    assert_eq!(c, 200, "{v}");
+    assert_eq!(log(&b).await[0]["signed_by"], KEYED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d53_unsigned_replace_withdraw_and_timer_for_a_keyed_address_are_refused() {
+    let b = broker().await;
+    let (c, v) = post(&b, "/send", signed_send(&b.key, KEYED, "one", "b", now())).await;
+    assert_eq!(c, 200, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let (c, v) = post(&b, "/withdraw", serde_json::json!({"from": KEYED, "id": id})).await;
+    assert_eq!(c, 403, "{v}");
+    let (c, v) = post(
+        &b,
+        "/replace",
+        serde_json::json!({"from": KEYED, "to": RECIPIENT, "kind": "request", "subject": "two", "body": "b", "replaces": id}),
+    )
+    .await;
+    assert_eq!(c, 403, "{v}");
+    let (c, v) = post(
+        &b,
+        "/timer",
+        serde_json::json!({"from": KEYED, "to": RECIPIENT, "kind": "request", "subject": "t", "body": "b", "in_secs": 5}),
+    )
+    .await;
+    assert_eq!(c, 403, "{v}");
+    let msgs = log(&b).await;
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].get("withdrawn_at").is_none());
+}
+
+/// Sets a signed timer for `KEYED` and returns its id.
+async fn held_timer(b: &Broker) -> String {
+    let at = now();
+    let f = Fields {
+        route: "timer", from: KEYED, to: RECIPIENT, kind: "request", subject: "s", body: "b",
+        in_secs: "3600", ..Default::default()
+    };
+    let (c, v) = post(
+        b,
+        "/timer",
+        serde_json::json!({"from": KEYED, "to": RECIPIENT, "kind": "request", "subject": "s",
+                           "body": "b", "in_secs": 3600, "signed_at": at, "sig": sign::sign(&b.key, &f, at)}),
+    )
+    .await;
+    assert_eq!(c, 200, "{v}");
+    v["id"].as_str().unwrap().to_string()
+}
+
+async fn pending_timers(b: &Broker) -> usize {
+    let (c, v) = get(b, &format!("/timers?addr={KEYED}")).await;
+    assert_eq!(c, 200, "{v}");
+    v["timers"].as_array().unwrap().len()
+}
+
+fn signed_cancel(key: &SigningKey, id: &str, at: i64) -> serde_json::Value {
+    let f = Fields { route: "timer/cancel", from: KEYED, target: id, ..Default::default() };
+    serde_json::json!({"addr": KEYED, "id": id, "signed_at": at, "sig": sign::sign(key, &f, at)})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d53_an_unsigned_timer_cancel_for_a_keyed_address_is_refused_and_the_timer_stays() {
+    let b = broker().await;
+    let id = held_timer(&b).await;
+    let (c, v) = post(&b, "/timer/cancel", serde_json::json!({"addr": KEYED, "id": id})).await;
+    assert_eq!(c, 403, "{v}");
+    assert!(error_of(&v).contains("--sign-key"), "{v}");
+    assert_eq!(pending_timers(&b).await, 1, "the timer is still pending");
+    // a signature made for another route is not a cancel
+    let (c, v) = post(&b, "/timer/cancel", signed_cancel(&sign::new_key().unwrap(), &id, now())).await;
+    assert_eq!(c, 403, "{v}");
+    assert_eq!(pending_timers(&b).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d53_a_signed_timer_cancel_for_a_keyed_address_cancels_it() {
+    let b = broker().await;
+    let id = held_timer(&b).await;
+    let (c, v) = post(&b, "/timer/cancel", signed_cancel(&b.key, &id, now())).await;
+    assert_eq!(c, 200, "{v}");
+    assert_eq!(pending_timers(&b).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timer_cancel_for_an_unkeyed_address_needs_no_signature() {
+    let b = broker().await;
+    let (c, v) = post(
+        &b,
+        "/timer",
+        serde_json::json!({"from": PLAIN, "to": RECIPIENT, "kind": "request", "subject": "s", "body": "b", "in_secs": 3600}),
+    )
+    .await;
+    assert_eq!(c, 200, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let (c, v) = post(&b, "/timer/cancel", serde_json::json!({"addr": PLAIN, "id": id})).await;
+    assert_eq!(c, 200, "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -297,12 +409,14 @@ async fn a_replacement_never_inherits_the_mark_of_what_it_replaces() {
                            "body": "b", "replaces": old}),
     )
     .await;
-    assert_eq!(c, 200, "(D53: unsigned for a keyed address is stored) {v}");
+    // D53 (a): an unsigned replacement for a keyed address is refused outright, so it can never
+    // be stored looking like (or without) what it replaces. Was: stored unmarked.
+    assert_eq!(c, 403, "{v}");
     let msgs = log(&b).await;
-    let new = msgs.iter().find(|m| m["subject"] == "second").unwrap();
-    assert!(new.get("signed_by").is_none(), "an unsigned replacement must not look verified: {new}");
-    let first = msgs.iter().find(|m| m["subject"] == "first").unwrap();
-    assert_eq!(first["signed_by"], KEYED, "what was replaced keeps what it had");
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert_eq!(msgs[0]["subject"], "first");
+    assert_eq!(msgs[0]["signed_by"], KEYED, "what was not replaced keeps what it had");
+    assert!(msgs[0].get("withdrawn_at").is_none(), "the refused replace withdrew nothing");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -485,4 +599,20 @@ async fn serve_refuses_to_start_on_a_bad_keys_file_naming_the_address() {
     .await;
     assert!(!o.status.success());
     assert!(err(&o).contains("machine-a/oops"), "{}", err(&o));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remind_cancel_with_a_sign_key_cancels_and_without_one_is_refused() {
+    let b = broker().await;
+    let path = b.dir.join("signer.key");
+    std::fs::write(&path, format!("{}\n", sign::to_hex(&b.key.to_bytes()))).unwrap();
+    let path = path.to_str().unwrap().to_string();
+    let id = held_timer(&b).await;
+    let o = cli(&b, &["remind", KEYED, "--cancel", &id]).await;
+    assert!(!o.status.success(), "an unsigned cancel must fail");
+    assert!(err(&o).contains("403"), "{}", err(&o));
+    assert_eq!(pending_timers(&b).await, 1);
+    let o = cli(&b, &["--sign-key", &path, "remind", KEYED, "--cancel", &id]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(pending_timers(&b).await, 0);
 }

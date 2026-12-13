@@ -34,10 +34,16 @@ explicitly not part of it and can change in a patch.
   the sender and `--json` carries `signed_by` only when set. The encoding that is signed is in
   `docs/usage.md`.
 - **`--sign-key <file>`** (env `AMB_SIGN_KEY`) signs `send`, `send --replaces`, `withdraw`, held
-  sends and `remind`. **`key new --out <file>`** writes a private key (never overwriting) and prints
+  sends, `remind` and `remind --cancel`. **`key new --out <file>`** writes a private key (never overwriting) and prints
   the public key; **`key public <file>`** prints it again.
 - `messages.signed_by` and `timers.signed_by` columns, added in place to an existing database.
-- Open (D53): an UNSIGNED request for a keyed address is, for now, accepted and stored unmarked.
+- **Unsigned mail from a keyed address is refused (D53 (a), 13 Dec 2026).** A request with no
+  signature whose sender address has a key in `--keys` is a 403 naming the fix (pass `--sign-key`
+  or set `AMB_SIGN_KEY`) on `/send`, `/replace`, `/withdraw`, `/timer` and `/timer/cancel`; nothing
+  is stored. Addresses with no key are unaffected. `/timer/cancel` now carries a signature too
+  (route `timer/cancel`, `from` = `addr`, `target` = the timer id), and `remind --cancel` signs
+  with `--sign-key` / `AMB_SIGN_KEY`. A broker with keyed addresses needs every client of those
+  addresses signing before it is started with them.
   The decision is one function in `src/server.rs`, `unsigned_for_keyed_address`.
 - Dependencies: `ed25519-dalek` 2 and `getrandom` 0.3.
 

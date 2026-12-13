@@ -337,13 +337,19 @@ fn check_signature(
     }
 }
 
-/// D53 (open, 10 Dec 2026): what to do with a request that does NOT carry a signature, for an
-/// address the broker holds a key for. Today it is let through and stored UNMARKED (`Ok(None)`):
-/// it does not look verified, and nothing is refused. The alternative is to refuse it:
-/// `Err(SigRefusal(StatusCode::FORBIDDEN, "<address> must sign its requests".into()))`. This is the one place that decides; it
-/// applies alike to /send, /replace, /withdraw and /timer. Changing it is the owner's call.
-fn unsigned_for_keyed_address(_f: &crate::sign::Fields) -> Result<Option<String>, SigRefusal> {
-    Ok(None)
+/// D53 (a), decided 13 Dec 2026: a request that does NOT carry a signature, for an address the
+/// broker holds a key for, is refused with a 403 naming the fix, and nothing is stored. Addresses
+/// with no key are unaffected: unsigned is accepted and stored unmarked. This is the one place
+/// that decides; it applies alike to /send, /replace, /withdraw, /timer and /timer/cancel.
+fn unsigned_for_keyed_address(f: &crate::sign::Fields) -> Result<Option<String>, SigRefusal> {
+    eprintln!("agent-msg-bus: unsigned request refused on /{} for keyed address {}", f.route, f.from);
+    Err(SigRefusal(
+        StatusCode::FORBIDDEN,
+        format!(
+            "{} requires a signed request: pass --sign-key <file> or set AMB_SIGN_KEY to its private key file",
+            f.from
+        ),
+    ))
 }
 
 async fn send(
@@ -677,6 +683,12 @@ pub struct CancelTimerBody {
     /// The address that set the timer.
     pub addr: String,
     pub id: String,
+    /// Signature (hex) over this request and the Unix time (seconds) it was made at, for an
+    /// address with a key. Both or neither. See `crate::sign` and docs/usage.md.
+    #[serde(default)]
+    pub sig: Option<String>,
+    #[serde(default)]
+    pub signed_at: Option<i64>,
 }
 
 /// Drop a held timer. Only by the address that set it, which the token binding covers.
@@ -694,6 +706,14 @@ async fn cancel_timer(
         Ok(w) => w,
         Err(why) => return forbidden(&why),
     };
+    if let Err(refused) = check_signature(
+        &st,
+        &crate::sign::Fields { route: "timer/cancel", from: &b.addr, target: &b.id, ..Default::default() },
+        b.sig.as_deref(),
+        b.signed_at,
+    ) {
+        return refused.into_response();
+    }
     match st.store.lock().unwrap().cancel_timer(&b.id, &b.addr) {
         Ok(true) => reply(serde_json::json!({"cancelled": b.id}), warning),
         Ok(false) => not_found(&format!(

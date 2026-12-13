@@ -1,6 +1,6 @@
 # Signed senders: design
 
-Status: built except the inbox mod's side (D53 open). Decided: a sender that must be trusted signs from an operating-system
+Status: built except the inbox mod's side (D53 decided (a), 13 Dec 2026). Decided: a sender that must be trusted signs from an operating-system
 account of its own (D47 (a), 10 Dec 2026).
 
 ## The problem
@@ -42,15 +42,17 @@ broker operator's step, made by hand.
 
 ## On the wire
 
-- A keyed address's `/send`, `/replace`, `/withdraw` and `/timer` carry a signature. The signature
+- A keyed address's `/send`, `/replace`, `/withdraw`, `/timer` and `/timer/cancel` carry a signature. The signature
   covers from, to, kind, subject, body, flags, the id being replaced or withdrawn, and a timestamp.
 - The broker refuses a timestamp more than a short window from its clock, and refuses a signature
   it has seen within that window, so a captured request cannot be replayed. The broker speaks plain
   http, so a bearer secret would be readable on the network; a signature over the request is not.
 - A message gains `signed_by` (the address whose key verified it) only when verified. A
   replacement never inherits it: it is verified afresh or not at all.
-- Open, D53: whether an unsigned request for a keyed address is refused (403) or stored without the
-  mark.
+- D53 (a), decided 13 Dec 2026: an unsigned request for a keyed address is refused with a 403 on
+  every one of those routes, and nothing is stored (a cancel leaves the timer pending). The message
+  names the fix: that address requires a signed request, pass `--sign-key` or set `AMB_SIGN_KEY`.
+  An address with no key is unaffected: unsigned is accepted and stored unmarked.
 
 ## Where it shows
 

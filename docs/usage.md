@@ -459,18 +459,19 @@ agent-msg-bus --sign-key <private key file> send --from <keyed address> --to <th
   stdout. On Unix it is created `0600`; on Windows it takes the folder's permissions, so make the
   folder the signing account's alone. Run `key new` yourself, as that account: it is the one step
   no session should do. `--sign-key` (or `AMB_SIGN_KEY`) names the file; it signs `send`,
-  `send --replaces`, `withdraw`, `send --at/--in` and `remind`, each time with the time it is made.
-- **On the wire** a signed request to `/send`, `/replace`, `/withdraw` or `/timer` carries two more
+  `send --replaces`, `withdraw`, `send --at/--in`, `remind` and `remind --cancel`, each time with the time it is made.
+- **On the wire** a signed request to `/send`, `/replace`, `/withdraw`, `/timer` or `/timer/cancel` carries two more
   JSON fields: `signed_at`, Unix seconds as an integer, and `sig`, the 64-byte Ed25519 signature as
   128 hex characters. Both or neither (400 otherwise).
 - **What is signed** is this byte string, so another client can make it. First the 31 ASCII bytes of
   `agent-msg-bus signed request v1` and then a NUL byte (0x00), 32 bytes in all. Then these twelve
   values in this order, each as a 4-byte big-endian length and then that many UTF-8 bytes (no
   separator, so one value cannot run into the next):
-  1. the route: `send`, `replace`, `withdraw` or `timer`
+  1. the route: `send`, `replace`, `withdraw`, `timer` or `timer/cancel`
   2. `from`  3. `to`  4. `kind`  5. `subject`  6. `body`  7. `reply_to`
   8. the receipt flag: `1` if `receipt` was asked for, else `0`
-  9. the id being replaced (`replaces`) or withdrawn (`id`)
+  9. the id being replaced (`replaces`), withdrawn (`id`) or whose timer is cancelled (`id`); for
+     `timer/cancel`, `from` is the request's `addr`
   10. a timer's `at`, exactly as sent
   11. a timer's `in_secs`, in decimal
   12. `signed_at`, in decimal
@@ -494,11 +495,13 @@ agent-msg-bus --sign-key <private key file> send --from <keyed address> --to <th
   replacement is verified on its own request and never inherits its predecessor's mark; a timer
   carries the mark of the request that set it onto the message it becomes. A withdraw, which stores
   nothing, is verified and answered like any other.
-- **Unsigned requests for a keyed address (open decision D53).** Today they are accepted and the
-  message is stored WITHOUT the mark, so it does not look verified; the other choice is to refuse
-  them with a 403. That is decided in one place in the broker (`unsigned_for_keyed_address` in
-  `src/server.rs`) and applies to all four routes, withdraw and replace included, until the owner
-  chooses. Until then a keyed address's mail is trustworthy only where it is marked `verified`.
+- **Unsigned requests for a keyed address are refused (D53 (a), 13 Dec 2026).** A request with no
+  `sig` whose sender address (`from`, or `addr` for a cancel) has a key in the broker's `--keys`
+  file is a 403, on `/send`, `/replace`, `/withdraw`, `/timer` and `/timer/cancel`, and nothing is
+  stored or cancelled. The error reads `<address> requires a signed request: pass --sign-key <file>
+  or set AMB_SIGN_KEY to its private key file`. An address with no key is unaffected: unsigned is
+  accepted and stored unmarked. It is decided in one place, `unsigned_for_keyed_address` in
+  `src/server.rs`.
 - **Needs** a broker that understands the fields. An older broker ignores them and stores the message
   unmarked; the client does not check, so for mail that must be believed, look for the mark.
 

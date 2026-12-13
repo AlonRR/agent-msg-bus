@@ -26,7 +26,7 @@ const DOMAIN: &[u8] = b"agent-msg-bus signed request v1\0";
 /// string.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fields<'a> {
-    /// `send`, `replace`, `withdraw` or `timer`.
+    /// `send`, `replace`, `withdraw`, `timer` or `timer/cancel`.
     pub route: &'a str,
     pub from: &'a str,
     pub to: &'a str,
