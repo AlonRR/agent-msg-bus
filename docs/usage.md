@@ -158,6 +158,13 @@ and cannot fail the hook. `--auto` allows **one attempt per 6 hours per machine*
 counts) in the install folder, and takes `auto-update.lock` there, so two sessions starting together
 cannot both update (a lock older than 15 minutes belongs to a dead process and is taken over).
 
+**Its outcome is not lost.** A detached process has no terminal, so each `--auto` attempt appends one
+line to `self-update.log` in the install folder: `<UTC time> | <outcome> | <source>`, where the outcome is
+`installed X -> Y`, `up to date`, `held back: broker reports A, build needs B.0`, `skipped: <reason>` or
+`failed: <reason>`, and the source is `github <repo>` or the path used. The file keeps the last 200 lines.
+`agent-msg-bus whoami` (the text output; `--json` is unchanged) prints the last line as `update  : ...` when
+it is under 7 days old and is a held-back or failed one, so a session sees a machine that is not updating.
+
 **Switching it off**, either of:
 
 | | |
@@ -197,7 +204,7 @@ minor is a wire or address-derivation change every client has to be updated for,
 within hours of a release while the broker is upgraded deliberately and later: without this a client
 would speak first a protocol its broker does not yet. A broker that cannot be reached (or has no
 config on this machine), or reports no version, counts as "not ready": the update waits, and prints
-why (`holding back 0.6.0: ... the broker reports 0.5.2, below 0.6.0`). A **patch** within the
+why (`held back: broker reports 0.5.2, build needs 0.6.0`). A **patch** within the
 installed minor needs no broker check, and neither does a first install. The relay is the same
 binary, so it is covered; its restart onto what is installed needs nothing more. The broker is read
 from the machine's `config.json`; the check asks it once, only when a minor is actually being crossed.

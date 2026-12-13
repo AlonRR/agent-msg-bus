@@ -271,21 +271,19 @@ pub fn minor_guard(
         return Ok(());
     }
     let need = format!("{}.{}.0", new_t.0, new_t.1);
+    let why = format!(
+        "it is a new minor over the installed {}, and clients never get ahead of the broker on a \
+         minor; it installs once the broker is upgraded.",
+        installed.unwrap_or("?")
+    );
+    // The first sentence is what `self-update.log` records, so it carries the whole finding.
     match broker() {
         None => Err(format!(
-            "holding back {new}: it is a new minor over the installed {}, and the broker cannot be \
-             reached or names no version, so it is not known to be on {need} yet. Clients never get \
-             ahead of the broker on a minor.",
-            installed.unwrap_or("?")
+            "held back: broker unreachable or reports no version, build needs {need}. {new}: {why}"
         )),
         Some(b) => match version_triple(&b) {
             Some(bt) if bt >= (new_t.0, new_t.1, 0) => Ok(()),
-            _ => Err(format!(
-                "holding back {new}: it is a new minor over the installed {}, and the broker reports \
-                 {b}, below {need}. It installs once the broker is upgraded; clients never get ahead \
-                 of the broker on a minor.",
-                installed.unwrap_or("?")
-            )),
+            _ => Err(format!("held back: broker reports {b}, build needs {need}. {new}: {why}")),
         },
     }
 }

@@ -171,6 +171,66 @@ pub fn try_lock(dir: &Path) -> Option<Lock> {
     None
 }
 
+// ---- the log ---------------------------------------------------------------------------------------
+
+pub const LOG_FILE: &str = "self-update.log";
+/// The log keeps this many lines; older ones are dropped as new ones are added.
+pub const LOG_KEEP: usize = 200;
+/// A held-back or failed last line is shown by `whoami` for this long.
+pub const SHOW_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
+
+fn utc(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
+}
+
+/// The log outcome for a "nothing happened" answer: `up to date`, the first sentence of a hold-back
+/// (`held back: broker reports A, build needs B.0`), else `skipped: <reason>`.
+pub fn classify_nothing(why: &str) -> String {
+    if why.starts_with("already on") {
+        return "up to date".into();
+    }
+    if why.starts_with("held back") {
+        return why.split(". ").next().unwrap_or(why).trim_end_matches('.').to_string();
+    }
+    format!("skipped: {}", why.trim_end_matches('.'))
+}
+
+/// Append one line (`<UTC time> | <outcome> | <source>`) to the log in `dir`, keeping the last
+/// `LOG_KEEP`. Best effort: a log that cannot be written must not matter to the update.
+pub fn append_log(dir: &Path, source: &str, outcome: &str) {
+    append_log_at(dir, time::OffsetDateTime::now_utc(), source, outcome)
+}
+
+pub fn append_log_at(dir: &Path, at: time::OffsetDateTime, source: &str, outcome: &str) {
+    let one = |s: &str| s.replace(['\r', '\n'], " ");
+    let line = format!("{} | {} | {}", utc(at), one(outcome), one(source));
+    let path = dir.join(LOG_FILE);
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    lines.push(line);
+    let from = lines.len().saturating_sub(LOG_KEEP);
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&path, lines[from..].join("\n") + "\n");
+}
+
+/// The last log line, when it is under `SHOW_FOR` old and records a held-back or failed attempt:
+/// what `whoami` shows a session. An old one, a success or a skip is not worth a session's attention.
+pub fn recent_problem(dir: &Path) -> Option<String> {
+    recent_problem_at(dir, time::OffsetDateTime::now_utc())
+}
+
+pub fn recent_problem_at(dir: &Path, now: time::OffsetDateTime) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(LOG_FILE)).ok()?;
+    let last = text.lines().rev().find(|l| !l.trim().is_empty())?;
+    let mut parts = last.splitn(3, " | ");
+    let when = time::OffsetDateTime::parse(parts.next()?, &time::format_description::well_known::Rfc3339).ok()?;
+    let outcome = parts.next()?;
+    let age = now - when;
+    let fresh = age >= time::Duration::ZERO && age.unsigned_abs() < SHOW_FOR;
+    (fresh && (outcome.starts_with("held back") || outcome.starts_with("failed"))).then(|| last.to_string())
+}
+
 // ---- the release ---------------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq)]

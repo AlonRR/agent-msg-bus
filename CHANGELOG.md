@@ -34,6 +34,9 @@ explicitly not part of it and can change in a patch.
   rename-aside only if newer; never a draft, a prerelease or a downgrade. 403/429 do nothing.
   `update_repo` in the config names another repository. New `ring` entry in Cargo.toml (SHA-256),
   already built as rustls's provider.
+- **Every `--auto` attempt is logged and the bad ones are shown.** One line per attempt in
+  `self-update.log` in the install folder (UTC time, outcome, source; last 200 lines kept), and
+  `whoami` (text only) prints the last line when it is a held-back or failed one under 7 days old.
 - **The SessionStart hook starts it, detached.** `self-update --auto` runs at most once per 6 hours per
   machine (`auto-update.stamp` in the install folder) under `auto-update.lock`, with no stdio in
   common with the hook, so it adds nothing to the hook's deadline and cannot fail it. Off:

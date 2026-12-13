@@ -913,7 +913,6 @@ fn broker_version() -> Option<String> {
 /// failure is still said out loud, on stderr, rather than swallowed.
 fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) {
     use agent_msg_bus::autoupdate as au;
-    use agent_msg_bus::update as up;
 
     let to = to.map(std::path::PathBuf::from).unwrap_or_else(au::installed_path);
     let cfg_source = agent_msg_bus::hook::load_config().map(|c| c.update_source).unwrap_or_default();
@@ -923,6 +922,7 @@ fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) 
     // peeked at the stamp: two sessions starting together both saw "due". The stamp is written
     // BEFORE the attempt, so a failed one (offline, rate limited) still counts.
     let _lock;
+    let mut log_dir = None;
     if auto && !dry_run {
         let dir = to.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
         if !au::due(&dir) {
@@ -942,24 +942,60 @@ fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) 
             return;
         }
         _lock = lock;
+        log_dir = Some(dir);
     }
 
-    let Some(from) = up::resolve_source(from, Some(env_source.as_str()), Some(cfg_source.as_str()))
+    self_update_attempt(from, &to, dry_run, &env_source, &cfg_source);
+
+    // The detached run has nobody to read its stdout, so every attempt leaves one line in
+    // `self-update.log` beside the binary, and `whoami` shows a recent held-back or failed one.
+    if let Some(dir) = log_dir {
+        if let Some((source, outcome)) = OUTCOME.lock().ok().and_then(|mut o| o.take()) {
+            au::append_log(&dir, &source, &outcome);
+        }
+    }
+}
+
+/// What the attempt ended as: (source, outcome), for `self-update.log`.
+static OUTCOME: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn note(source: &str, outcome: String) {
+    if let Ok(mut o) = OUTCOME.lock() {
+        *o = Some((source.to_string(), outcome));
+    }
+}
+
+fn self_update_attempt(from: Option<&str>, to: &std::path::Path, dry_run: bool, env_source: &str, cfg_source: &str) {
+    use agent_msg_bus::autoupdate as au;
+    use agent_msg_bus::update as up;
+    let to = to.to_path_buf();
+
+    let Some(from) = up::resolve_source(from, Some(env_source), Some(cfg_source))
     else {
         // No explicit source: the latest GitHub release, unless switched off.
         if !au::enabled() {
+            note("none", "skipped: no source configured and automatic updates are off".into());
             println!(
                 "self-update: no source configured and automatic updates are off (AMB_AUTO_UPDATE \
                  or `auto_update` in the config file); nothing to do."
             );
             return;
         }
+        let source = format!("github {}", au::repo());
+        let before = if to.exists() { up::version_of(&to) } else { None };
         match au::run(&au::api_base(), &au::repo(), &to, dry_run, &|new, inst| {
             up::minor_guard(new, inst, &broker_version)
         }) {
-            au::Outcome::Nothing(why) => println!("self-update: {why}."),
-            au::Outcome::Failed(why) => eprintln!("self-update: FAILED: {why} - continuing."),
+            au::Outcome::Nothing(why) => {
+                note(&source, au::classify_nothing(&why));
+                println!("self-update: {why}.")
+            }
+            au::Outcome::Failed(why) => {
+                note(&source, format!("failed: {why}"));
+                eprintln!("self-update: FAILED: {why} - continuing.")
+            }
             au::Outcome::Installed { version, to, backup } => {
+                note(&source, format!("installed {} -> {version}", before.as_deref().unwrap_or("none")));
                 println!("self-update: installed {version} at {} from the GitHub release", to.display());
                 println!("self-update: previous build kept at {}", backup.display());
                 let holders = up::processes_still_on_the_old_build();
@@ -974,7 +1010,9 @@ fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) 
         }
         return;
     };
+    let source = from.display().to_string();
     if !from.exists() {
+        note(&source, "skipped: the source does not exist".into());
         println!("self-update: source {} does not exist; nothing to do.", from.display());
         return;
     }
@@ -984,19 +1022,30 @@ fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) 
 
     match up::decide(source_version.as_deref(), installed.as_deref()) {
         up::SelfUpdate::NoSource => {
+            note(&source, "skipped: the source could not report a version".into());
             println!("self-update: {} could not report a version; nothing to do.", from.display())
         }
-        up::SelfUpdate::AlreadyCurrent(v) => println!("self-update: already on {v}; nothing to do."),
-        up::SelfUpdate::SourceIsOlder { source, installed } => println!(
-            "self-update: the source is {source} and {installed} is installed — keeping the newer \
-             one. Nothing to do."
-        ),
-        up::SelfUpdate::CannotCompare { source, installed } => println!(
-            "self-update: cannot tell whether {source} is newer than the installed {installed}, so \
-             nothing was changed."
-        ),
+        up::SelfUpdate::AlreadyCurrent(v) => {
+            note(&source, "up to date".into());
+            println!("self-update: already on {v}; nothing to do.")
+        }
+        up::SelfUpdate::SourceIsOlder { source: src, installed } => {
+            note(&source, format!("skipped: the source is {src}, older than the installed {installed}"));
+            println!(
+                "self-update: the source is {src} and {installed} is installed — keeping the newer \
+                 one. Nothing to do."
+            )
+        }
+        up::SelfUpdate::CannotCompare { source: src, installed } => {
+            note(&source, format!("skipped: cannot compare {src} with the installed {installed}"));
+            println!(
+                "self-update: cannot tell whether {src} is newer than the installed {installed}, so \
+                 nothing was changed."
+            )
+        }
         up::SelfUpdate::Install { version } => {
             if let Err(why) = up::minor_guard(&version, installed.as_deref(), &broker_version) {
+                note(&source, au::classify_nothing(&why));
                 println!("self-update: {why}");
                 return;
             }
@@ -1010,6 +1059,7 @@ fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) 
             }
             match up::plan(&from, &to).and_then(|p| up::apply(&p).map(|()| p)) {
                 Ok(p) => {
+                    note(&source, format!("installed {} -> {version}", installed.as_deref().unwrap_or("none")));
                     println!("self-update: installed {version} at {}", p.to.display());
                     println!("self-update: previous build kept at {}", p.backup.display());
                     print_tidy(&up::tidy(&p.to, up::KEEP_OLD, false), false);
@@ -1023,7 +1073,10 @@ fn self_update(from: Option<&str>, to: Option<&str>, dry_run: bool, auto: bool) 
                     }
                 }
                 // Loud, and still exit 0: the caller is a boot task that has a fleet to start.
-                Err(e) => eprintln!("self-update: FAILED to install {version}: {e} — continuing."),
+                Err(e) => {
+                    note(&source, format!("failed: {e}"));
+                    eprintln!("self-update: FAILED to install {version}: {e} — continuing.")
+                }
             }
         }
     }
@@ -1208,6 +1261,12 @@ fn whoami(cli: &Cli, json: bool) {
     }
     println!("broker  : {url}");
     println!("relay   : {}", cfg.relay);
+    // The background self-update has no terminal: a recent held-back or failed attempt is shown here.
+    if let Some(dir) = agent_msg_bus::autoupdate::installed_path().parent() {
+        if let Some(line) = agent_msg_bus::autoupdate::recent_problem(dir) {
+            println!("update  : {line}   (from self-update.log beside the binary)");
+        }
+    }
     let watch_cmd = match (&fallback, &identity.member_of) {
         (_, Some(m)) => format!("agent-msg-bus watch {addr} --member-of {m}"),
         (Some(f), None) => format!("agent-msg-bus watch {addr} --fallback {f}"),

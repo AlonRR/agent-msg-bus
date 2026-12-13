@@ -572,3 +572,138 @@ fn an_explicit_source_is_held_to_the_same_rule() {
     assert_eq!(std::fs::read(&to).unwrap(), before, "--from got a minor past the broker");
     assert!(say(&out).contains("broker"), "{}", say(&out));
 }
+
+// ---- every --auto attempt leaves a line in self-update.log, and whoami shows a bad recent one -----
+
+fn log_lines(to: &Path) -> Vec<String> {
+    std::fs::read_to_string(to.parent().unwrap().join("self-update.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn last_log(to: &Path) -> String {
+    log_lines(to).pop().unwrap_or_else(|| panic!("no self-update.log in {}", to.parent().unwrap().display()))
+}
+
+#[test]
+fn every_auto_outcome_is_logged_with_its_source() {
+    let source = format!("github {REPO}");
+    // installed
+    let d = scratch("log-installed");
+    let to = fake_installed(&d, "0.0.1");
+    self_update(&d, &serve(Spec::good()), &to, &["--auto"]);
+    let l = last_log(&to);
+    assert!(l.contains(&format!("| installed 0.0.1 -> {VERSION} |")) && l.ends_with(&source), "{l}");
+    let stamp = l.split(" | ").next().unwrap();
+    assert!(time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339).is_ok(), "{l}");
+
+    // up to date
+    let d = scratch("log-current");
+    let to = fake_installed(&d, VERSION);
+    self_update(&d, &serve(Spec::good()), &to, &["--auto"]);
+    assert!(last_log(&to).contains("| up to date |"), "{}", last_log(&to));
+
+    // held back
+    let d = scratch("log-held");
+    write_config(&d, &broker(Some("0.4.9")));
+    let to = fake_installed(&d, "0.0.1");
+    self_update(&d, &serve(Spec::good()), &to, &["--auto"]);
+    let l = last_log(&to);
+    assert!(l.contains(&format!("| held back: broker reports 0.4.9, build needs {}.0 |", &VERSION[..3])), "{l}");
+
+    // skipped (rate limited)
+    let d = scratch("log-skipped");
+    let to = fake_installed(&d, "0.0.1");
+    let mut spec = Spec::good();
+    spec.api_status = 429;
+    self_update(&d, &serve(spec), &to, &["--auto"]);
+    assert!(last_log(&to).contains("| skipped: "), "{}", last_log(&to));
+
+    // failed (hash mismatch)
+    let d = scratch("log-failed");
+    let to = fake_installed(&d, "0.0.1");
+    let mut spec = Spec::good();
+    spec.sha_file = format!("{}  {}\n", "0".repeat(64), asset_name());
+    self_update(&d, &serve(spec), &to, &["--auto"]);
+    assert!(last_log(&to).contains("| failed: "), "{}", last_log(&to));
+
+    // an explicit source is named as the source
+    let d = scratch("log-explicit");
+    let to = fake_installed(&d, "0.0.1");
+    let src = d.join("built.bin");
+    std::fs::copy(BIN, &src).unwrap();
+    let out = cmd(&d, None)
+        .env("AMB_UPDATE_SOURCE", &src)
+        .args(["self-update", "--auto", "--to"])
+        .arg(&to)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let l = last_log(&to);
+    assert!(l.contains("| installed 0.0.1 ->") && l.ends_with(&src.display().to_string()), "{l}");
+}
+
+#[test]
+fn the_log_keeps_only_the_last_200_lines() {
+    let d = scratch("log-trunc");
+    let to = fake_installed(&d, VERSION);
+    let old: Vec<String> = (1..=250).map(|i| format!("2026-01-01T00:00:00Z | up to date | line {i}")).collect();
+    std::fs::write(d.join("self-update.log"), old.join("\n") + "\n").unwrap();
+
+    self_update(&d, &serve(Spec::good()), &to, &["--auto"]);
+
+    let lines = log_lines(&to);
+    assert_eq!(lines.len(), 200, "not bounded");
+    assert!(lines[0].ends_with("line 52"), "kept the wrong end: {}", lines[0]);
+    assert!(lines[198].ends_with("line 250") && lines[199].contains("| up to date |"));
+}
+
+fn whoami_says(d: &Path, to: &Path) -> String {
+    write_config(d, modern_broker());
+    let out = cmd(d, None).env("AMB_INSTALLED_BINARY", to).arg("whoami").output().unwrap();
+    assert!(out.status.success(), "whoami failed: {}", say(&out));
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn put_log(to: &Path, age: Duration, outcome: &str) {
+    let at = time::OffsetDateTime::now_utc() - time::Duration::try_from(age).unwrap();
+    let stamp = at.format(&time::format_description::well_known::Rfc3339).unwrap();
+    std::fs::write(to.parent().unwrap().join("self-update.log"), format!("{stamp} | {outcome} | github {REPO}\n"))
+        .unwrap();
+}
+
+#[test]
+fn whoami_shows_a_recent_held_back_or_failed_line_and_hides_the_rest() {
+    let hour = Duration::from_secs(3600);
+    let held = "held back: broker reports 0.4.9, build needs 0.5.0";
+    for (name, age, outcome, shown) in [
+        ("held", hour, held, true),
+        ("failed", hour, "failed: SHA-256 mismatch", true),
+        ("old", Duration::from_secs(8 * 24 * 3600), held, false),
+        ("fine", hour, "up to date", false),
+        ("installed", hour, "installed 0.4.0 -> 0.5.0", false),
+    ] {
+        let d = scratch(&format!("whoami-{name}"));
+        let to = fake_installed(&d, VERSION);
+        put_log(&to, age, outcome);
+        let text = whoami_says(&d, &to);
+        assert_eq!(text.contains(outcome), shown, "{name}: {text}");
+    }
+    // No log at all: nothing, and no complaint.
+    let d = scratch("whoami-none");
+    let to = fake_installed(&d, VERSION);
+    assert!(!whoami_says(&d, &to).contains("self-update.log"));
+}
+
+#[test]
+fn whoami_json_keeps_its_keys() {
+    let d = scratch("whoami-json");
+    let to = fake_installed(&d, VERSION);
+    put_log(&to, Duration::from_secs(60), "held back: broker reports 0.4.9, build needs 0.5.0");
+    write_config(&d, modern_broker());
+    let out = cmd(&d, None).env("AMB_INSTALLED_BINARY", &to).args(["whoami", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v.get("update").is_none(), "the pinned key set grew: {v}");
+}
