@@ -871,6 +871,7 @@ mod tests {
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("amb-job-unit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); // never inherit an earlier run's files
         std::fs::create_dir_all(&d).unwrap();
         d.join("f.log")
     }
