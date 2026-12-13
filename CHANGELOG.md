@@ -58,6 +58,9 @@ explicitly not part of it and can change in a patch.
   timer) and reading and sending on it with this one.
 - `tokio` 1.53.1 to 1.54.2 (`Cargo.lock` only), past the unsound-warning RUSTSEC-2026-0386
   (`AsyncFd::new` and related constructors).
+- `ed25519-dalek` 2 to 3, which takes `curve25519-dalek` 4.1.3 to 5.1.0 (RUSTSEC-2026-0620, a bug
+  in its AVX-512 backend, which only a nightly build compiles). Keys and signatures are byte for
+  byte the same: a test pins RFC 8032's first vector and a signature made by the 2.2 build.
 
 ## [0.4.42] — 2026-12-10
 
