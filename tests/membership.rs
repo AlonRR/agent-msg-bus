@@ -250,3 +250,88 @@ async fn a_member_of_a_pattern_is_refused() {
     let r = tokio_tungstenite::connect_async(h.url(S1, Some("machine-a/*"))).await;
     assert!(r.is_err(), "a wildcard is not a mailbox");
 }
+
+// ---- who is woken for repo mail (D69 (c)) -------------------------------------------------------
+//
+// One message to the repo address reaches every live member, but only one of them should be woken
+// for it, or every idle session in the repo starts the same piece of work. The broker marks that one
+// member's frame `wake: true`; the others' frames carry no such field.
+
+/// The members' live addresses, polled until the broker has dropped `gone` (a socket that has
+/// closed is released by the broker asynchronously). Skips with a reason if it never does.
+async fn wait_until_released(h: &Harness, gone: &str) -> bool {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let c = h.client();
+        let live = blocking(move || c.peers(true).map(|p| p.live).unwrap_or_default()).await;
+        if !live.iter().any(|a| a == gone) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repo_mail_wakes_exactly_one_member_the_one_connected_longest() {
+    let h = start().await;
+    // S2 connects second, so S1 is the longest-connected, whatever the order the map holds them in.
+    let mut s1 = connect(&h, S1, Some(REPO)).await;
+    let mut s2 = connect(&h, S2, Some(REPO)).await;
+    send(&h, REPO, "for the repo").await;
+    let first = next_text(&mut s1, WAIT).await.expect("S1 was not pushed the repo mail");
+    let second = next_text(&mut s2, WAIT).await.expect("S2 was not pushed the repo mail");
+    assert_eq!(first["wake"], true, "the longest-connected member was not marked to wake: {first}");
+    assert!(second.get("wake").is_none(), "a second member was marked to wake too: {second}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mark_passes_to_the_next_member_when_the_first_has_gone() {
+    let h = start().await;
+    let s1 = connect(&h, S1, Some(REPO)).await;
+    let mut s2 = connect(&h, S2, Some(REPO)).await;
+    drop(s1);
+    assert!(wait_until_released(&h, S1).await, "SKIP-REASON: the broker did not release S1 in {WAIT:?}");
+    send(&h, REPO, "after S1 left").await;
+    let got = next_text(&mut s2, WAIT).await.expect("S2 was not pushed the repo mail");
+    assert_eq!(got["wake"], true, "the remaining member was not the one to wake: {got}");
+}
+
+/// A session's own mail wakes as it always has (by kind, in the mod): the broker adds nothing to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_own_mail_is_never_marked_to_wake() {
+    let h = start().await;
+    let mut s1 = connect(&h, S1, Some(REPO)).await;
+    send(&h, S1, "for one session").await;
+    let got = next_text(&mut s1, WAIT).await.expect("not pushed its own mail");
+    assert_eq!(got["mailbox"], S1);
+    assert!(got.get("wake").is_none(), "own mail carries a wake mark: {got}");
+}
+
+/// A socket that holds the repo address itself (an older client) is not a member. It sees the wire
+/// it always did, and the mark goes to a member, never to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_that_is_not_a_member_never_carries_the_mark() {
+    let h = start().await;
+    let mut direct = connect(&h, REPO, None).await;
+    let mut member = connect(&h, S1, Some(REPO)).await;
+    send(&h, REPO, "for the repo").await;
+    let d = next_text(&mut direct, WAIT).await.expect("the direct holder was not pushed it");
+    let m = next_text(&mut member, WAIT).await.expect("the member was not pushed it");
+    assert!(d.get("wake").is_none() && d.get("mailbox").is_none(), "the old wire changed: {d}");
+    assert_eq!(m["wake"], true, "{m}");
+}
+
+/// A reconnect's replay is not news: the session is starting and reads its backlog, so nothing in it
+/// asks for a wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_frame_is_never_marked_to_wake() {
+    let h = start().await;
+    send(&h, REPO, "queued before anyone joined").await;
+    let mut s1 = connect(&h, S1, Some(REPO)).await;
+    let got = next_text(&mut s1, WAIT).await.expect("no replay");
+    assert_eq!(got["replay"], true);
+    assert!(got.get("wake").is_none(), "a replay carries a wake mark: {got}");
+}

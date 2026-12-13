@@ -32,8 +32,10 @@ pub struct Hub {
 #[derive(Clone, Debug)]
 pub enum Push {
     /// A message, and the mailbox it was delivered from: the socket's own address, or the repo
-    /// mailbox it is a member of.
-    Msg { msg: Box<Message>, mailbox: String },
+    /// mailbox it is a member of. `wake` is set on exactly one member's copy of a repo mailbox's
+    /// mail (D69 (c)): the one whose session should be woken for it. Never set on a socket's own
+    /// mail, nor on a socket that is not a member.
+    Msg { msg: Box<Message>, mailbox: String, wake: bool },
     /// An ack moved the cursor of `mailbox` to `up_to`, so a member can drop what it counted.
     Cursor { mailbox: String, up_to: String },
 }
@@ -178,16 +180,32 @@ impl Hub {
     /// Best-effort by design: anything not delivered here is still in the store and replays on the
     /// recipient's next connect. Delivery is never assumed from a successful push - only from an
     /// explicit ack.
+    ///
+    /// **One member wakes (D69 (c)).** When the message reaches a repo mailbox, the sockets it is
+    /// pushed to as a member (target mailbox is not the socket's own address) are the candidates,
+    /// and exactly one of them is marked `wake`: the one that has been connected the longest, which
+    /// is the lowest connection id, since ids are handed out in order of connecting. A session
+    /// that has held its socket longest is the least likely to be a short-lived one about to go,
+    /// and the choice is the same for every observer, so two brokers' worth of sessions never
+    /// disagree about who was asked. A socket that is not a member never carries the mark.
     pub fn deliver_to(&self, msg: &Message, targets: &[(String, String)]) -> usize {
         let conns = self.conns.lock().unwrap();
         let mut sent = 0;
+        let live = |addr: &String| addr != &msg.from || msg.is_reminder();
+        let waker: Option<&String> = targets
+            .iter()
+            .filter(|(addr, mailbox)| addr != mailbox && live(addr))
+            .filter_map(|(addr, _)| conns.get(addr).map(|c| (c.id, addr)))
+            .min()
+            .map(|(_, addr)| addr);
         for (addr, mailbox) in targets {
             // A sender is never pushed its own message, except a reminder it set for itself.
-            if addr == &msg.from && !msg.is_reminder() {
+            if !live(addr) {
                 continue;
             }
             if let Some(c) = conns.get(addr) {
-                let push = Push::Msg { msg: Box::new(msg.clone()), mailbox: mailbox.clone() };
+                let wake = addr != mailbox && waker == Some(addr);
+                let push = Push::Msg { msg: Box::new(msg.clone()), mailbox: mailbox.clone(), wake };
                 if c.tx.send(push).is_ok() {
                     sent += 1;
                 }

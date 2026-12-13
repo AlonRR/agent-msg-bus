@@ -1887,7 +1887,7 @@ async fn drive(
         // step is easy to skip - and an unacked message then arrives again on every reconnect,
         // looking identical to a fresh duplicate. Saying "you have seen this and never acked it"
         // turns a silent repeat into a signal.
-        if send_msg(&mut tx, &m, true, named(mailbox).as_deref()).await.is_err() {
+        if send_msg(&mut tx, &m, true, named(mailbox).as_deref(), false).await.is_err() {
             socket_gone(&st, &addr, conn_id);
             return;
         }
@@ -1912,8 +1912,8 @@ async fn drive(
                 }
             },
             msg = rx.recv() => match msg {
-                Some(Push::Msg { msg, mailbox }) => {
-                    if send_msg(&mut tx, &msg, false, named(&mailbox).as_deref()).await.is_err() { break; }
+                Some(Push::Msg { msg, mailbox, wake }) => {
+                    if send_msg(&mut tx, &msg, false, named(&mailbox).as_deref(), wake).await.is_err() { break; }
                 }
                 Some(Push::Cursor { mailbox, up_to }) => {
                     let frame = serde_json::json!({"frame": "cursor", "mailbox": mailbox, "up_to": up_to});
@@ -1960,10 +1960,18 @@ async fn send_msg(
     m: &Message,
     replay: bool,
     mailbox: Option<&str>,
+    wake: bool,
 ) -> Result<(), axum::Error> {
     let mut v = serde_json::to_value(m).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(mb), Some(o)) = (mailbox, v.as_object_mut()) {
         o.insert("mailbox".into(), serde_json::Value::String(mb.to_string()));
+    }
+    // Only the one member chosen to be woken for repo mail carries it; everyone else's frame has no
+    // such field, so a consumer reads absence as "do not wake for this".
+    if wake {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("wake".into(), serde_json::Value::Bool(true));
+        }
     }
     if replay {
         if let Some(o) = v.as_object_mut() {

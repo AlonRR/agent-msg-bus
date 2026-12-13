@@ -256,6 +256,35 @@ async fn enforced_subscribing_to_another_machines_address_is_refused() {
     assert!(tokio_tungstenite::connect_async(mine).await.is_ok(), "its own address was refused");
 }
 
+/// A membership is a second mailbox on the socket: the repo mailbox's live mail is pushed to it. So
+/// `member_of` is bound to the token's machine like the address itself, or a token for one machine
+/// could be pushed another machine's repo mail by joining it (docs/session-mailboxes.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn enforced_joining_another_machines_repo_mailbox_is_refused() {
+    let r = rig(Some(Binding::Enforce)).await;
+    let ws = r.base.replace("http://", "ws://");
+    let theirs = format!(
+        "{ws}/sub?addr=machine-a%2Frepo.aaaaaaaa&member_of=machine-b%2Frepo&token={TOKEN_A}" // secret-gate: allow
+    );
+    assert!(tokio_tungstenite::connect_async(theirs).await.is_err(), "joined another machine's repo mailbox");
+    // The refusal took nothing with it: the same session joins its own machine's repo mailbox.
+    let mine = format!(
+        "{ws}/sub?addr=machine-a%2Frepo.aaaaaaaa&member_of=machine-a%2Frepo&token={TOKEN_A}" // secret-gate: allow
+    );
+    assert!(tokio_tungstenite::connect_async(mine).await.is_ok(), "its own machine's repo mailbox was refused");
+}
+
+/// Warn mode lets it through, as for every other route, so a machine can find out before enforce.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_warn_mode_joining_another_machines_repo_mailbox_still_connects() {
+    let r = rig(Some(Binding::Warn)).await;
+    let ws = r.base.replace("http://", "ws://");
+    let theirs = format!(
+        "{ws}/sub?addr=machine-a%2Frepo.aaaaaaaa&member_of=machine-b%2Frepo&token={TOKEN_A}" // secret-gate: allow
+    );
+    assert!(tokio_tungstenite::connect_async(theirs).await.is_ok(), "warn mode refused it");
+}
+
 // ---- no auth -----------------------------------------------------------------------------------
 
 /// `--insecure-no-auth` has no tokens, so there is no machine to bind to and nothing is checked.
