@@ -56,6 +56,8 @@ explicitly not part of it and can change in a patch.
   the bundled SQLite from 3.46 to 3.55.0. No source change was needed. An existing database file
   opens and reads unchanged, checked by writing one with the previous build (messages and a held
   timer) and reading and sending on it with this one.
+- `tokio` 1.53.1 to 1.54.2 (`Cargo.lock` only), past the unsound-warning RUSTSEC-2026-0386
+  (`AsyncFd::new` and related constructors).
 
 ## [0.4.42] — 2026-12-10
 
