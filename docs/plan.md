@@ -234,6 +234,7 @@ here.
 |---|---|
 | `POST /register` | `{addr, session_id, machine, repo, cwd, pid}` → claims an address |
 | `GET /sub?addr=…&token=…` | WebSocket. Server pushes JSON **text** frames. Replays unacked backlog on connect |
+| `GET /sub?addr=…&member_of=<repo addr>` | added in 0.4.44: the socket also reads that repo mailbox: its mail is pushed, its backlog replayed after the socket's own, and frames carry `mailbox`; an ack on it sends `{frame: "cursor", mailbox, up_to}` to the other members (design: `docs/session-mailboxes.md`) |
 | `POST /send` | `{to, subject, body, kind, reply_to}` → `{id}` |
 | `POST /ack` | `{addr, up_to_id}` |
 | `GET /peers` | live + known addresses |

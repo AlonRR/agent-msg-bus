@@ -4,7 +4,7 @@
 //! them. That is what makes the core swappable: if hand-rolled durability disappoints, this surface
 //! can sit in front of NATS instead and no client changes.
 
-use crate::hub::{Auth, Binding, Hub};
+use crate::hub::{Auth, Binding, Hub, Push};
 use crate::store::{Message, NewMessage, Refusal, Registration, Store};
 use axum::extract::ws::{CloseCode, CloseFrame, Message as Ws, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -470,17 +470,25 @@ fn deliver(st: &AppState, stored: &Message) -> usize {
     // after a migration the successor's socket holds the NEW name while the message is addressed to
     // a name it inherited, so the match has to be made against every name the mailbox answers to.
     // See `Hub::deliver_to` for what the narrower version cost.
-    let targets: Vec<String> = {
-        let live = st.hub.live();
+    //
+    // A socket that joined a repo mailbox (`/sub?member_of=`) is also a target when the message
+    // reaches that mailbox, and the frame names the mailbox it came from. Each socket is a target
+    // once: its own name first, so a session that is a member of its own address is pushed once.
+    let targets: Vec<(String, String)> = {
+        let live = st.hub.live_members();
         let store = st.store.lock().unwrap();
+        let reaches = |mailbox: &str| {
+            store
+                .names_for(mailbox)
+                .map(|names| names.iter().any(|n| crate::store::addr_matches(&stored.to, n)))
+                .unwrap_or(false)
+        };
         live.into_iter()
-            .filter(|addr| {
-                store
-                    .names_for(addr)
-                    .map(|names| {
-                        names.iter().any(|n| crate::store::addr_matches(&stored.to, n))
-                    })
-                    .unwrap_or(false)
+            .filter_map(|(addr, member_of)| {
+                if reaches(&addr) {
+                    return Some((addr.clone(), addr));
+                }
+                member_of.filter(|m| reaches(m)).map(|m| (addr, m))
             })
             .collect()
     };
@@ -728,6 +736,10 @@ async fn cancel_timer(
 pub struct AckBody {
     pub addr: String,
     pub up_to_id: String,
+    /// The acking session's own address. Optional, and only used to leave that session's socket out
+    /// of the `cursor` frames its ack makes: it knows what it acked.
+    #[serde(default)]
+    pub by: Option<String>,
 }
 
 async fn ack(
@@ -758,17 +770,40 @@ async fn ack(
         Err(e) => return server_error(e),
         Ok(None) => {}
     }
+    let owner = store.mailbox_of(&b.addr).unwrap_or_else(|_| b.addr.clone());
+    let before = store.cursor_of(&owner).unwrap_or_default();
     let receipts = match store.ack(&b.addr, &b.up_to_id) {
         Ok(made) => made,
         Err(e) => return server_error(e),
     };
+    let after = store.cursor_of(&owner).unwrap_or_default();
     // Pushed after the store is let go: `deliver` takes the same lock. The receipts are already
     // stored, so a sender that is not connected finds them on its next read.
     drop(store);
     for r in &receipts {
         deliver(&st, r);
     }
+    if after > before {
+        announce_cursor(&st, &owner, &after, b.by.as_deref());
+    }
     reply(serde_json::json!({"ok": true}), warning)
+}
+
+/// Tell every live member of the mailbox `owner` that its cursor moved to `up_to`, except the
+/// session that acked (`by`). A member is a socket that subscribed with `member_of` naming this
+/// mailbox, or an alias of it. Only a move is announced, so a repeated ack is quiet.
+fn announce_cursor(st: &AppState, owner: &str, up_to: &str, by: Option<&str>) {
+    let members: Vec<(String, String)> = {
+        let live = st.hub.live_members();
+        let store = st.store.lock().unwrap();
+        live.into_iter()
+            .filter_map(|(addr, m)| Some((addr, m?)))
+            .filter(|(addr, m)| Some(addr.as_str()) != by && store.mailbox_of(m).as_deref().ok() == Some(owner))
+            .collect()
+    };
+    for (addr, mailbox) in members {
+        st.hub.send_cursor(&[addr], &mailbox, up_to);
+    }
 }
 
 /// What a refusal of a sender's change travels as: the status says whose move it is.
@@ -1602,6 +1637,10 @@ pub struct SubParams {
     pub token: Option<String>,
     #[serde(default)]
     pub force: Option<String>,
+    /// The repo mailbox this session also reads, over this one socket: its mail is pushed here, its
+    /// backlog replayed on connect, and its cursor moves announced. Absent: only `addr`, as before.
+    #[serde(default)]
+    pub member_of: Option<String>,
 }
 
 async fn sub(
@@ -1623,11 +1662,22 @@ async fn sub(
     }
     // The widest door: a subscriber is pushed the mailbox's live mail. Warn mode has no reply body
     // to carry a warning in, so for a subscribe the broker's log is the only record.
-    if let Err(why) = bind(&st, bearer.as_deref(), "sub", &[&p.addr]) {
+    // An empty value is no value, so a client may always send the parameter.
+    let member_of = p.member_of.as_deref().filter(|m| !m.is_empty()).map(str::to_string);
+    if let Some(m) = &member_of {
+        // A membership is one mailbox. A pattern would name many, and the cursor frame and the
+        // replay both need exactly one.
+        if m.contains('*') || !m.contains('/') {
+            return bad_request("member_of must be one mailbox address, such as machine/repo");
+        }
+    }
+    let mut bound = vec![p.addr.as_str()];
+    bound.extend(member_of.as_deref());
+    if let Err(why) = bind(&st, bearer.as_deref(), "sub", &bound) {
         return forbidden(&why);
     }
     let force = matches!(p.force.as_deref(), Some("1") | Some("true"));
-    let (conn_id, rx) = match st.hub.claim(&p.addr, force) {
+    let (conn_id, rx) = match st.hub.claim(&p.addr, force, member_of.as_deref()) {
         Some(v) => v,
         None => {
             return (
@@ -1657,9 +1707,18 @@ async fn sub(
         if let Err(e) = store.promote(&p.addr) {
             eprintln!("agent-msg-bus: could not promote {}: {e}", p.addr);
         }
+        // The repo mailbox needs a cursor too, for the same reason: without one it reads as the
+        // empty string and the whole history it matches is replayed. No promote: a member does not
+        // make the repo address a session.
+        if let Some(m) = &member_of {
+            let machine = m.split('/').next().unwrap_or_default().to_string();
+            if let Err(e) = store.ensure_registered(m, &machine) {
+                eprintln!("agent-msg-bus: could not register {m}: {e}");
+            }
+        }
     }
     let addr = p.addr.clone();
-    ws.on_upgrade(move |socket| drive(socket, st, addr, conn_id, rx))
+    ws.on_upgrade(move |socket| drive(socket, st, addr, member_of, conn_id, rx))
 }
 
 /// One socket's lifetime: replay whatever is unacked, then stream new messages, pinging so an idle
@@ -1672,21 +1731,37 @@ async fn drive(
     socket: WebSocket,
     st: AppState,
     addr: String,
+    member_of: Option<String>,
     conn_id: crate::hub::ConnId,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
 ) {
     let (mut tx, mut incoming) = socket.split();
 
     // Replay first. These are messages the recipient has not acked - either it was offline when
     // they were sent, or it received them and died before acking. At-least-once: a duplicate is
     // recoverable, a lost message is not.
-    let backlog = st.store.lock().unwrap().pending_for(&addr).unwrap_or_default();
-    for m in backlog {
+    //
+    // A member's replay is its own backlog, then the repo mailbox's. Frames name their mailbox only
+    // for a member, so a client that never sent `member_of` sees the wire it always did.
+    let mut backlog: Vec<(Message, &str)> = Vec::new();
+    {
+        let store = st.store.lock().unwrap();
+        backlog.extend(store.pending_for(&addr).unwrap_or_default().into_iter().map(|m| (m, addr.as_str())));
+        if let Some(repo) = member_of.as_deref().filter(|r| *r != addr) {
+            let mut seen: std::collections::HashSet<String> = backlog.iter().map(|(m, _)| m.id.clone()).collect();
+            // A message already replayed from the first mailbox is not sent twice, as it would be
+            // when the session's name is an alias of the repo's.
+            let more = store.pending_for(repo).unwrap_or_default();
+            backlog.extend(more.into_iter().filter(|m| seen.insert(m.id.clone())).map(|m| (m, repo)));
+        }
+    }
+    let named = |mailbox: &str| member_of.is_some().then(|| mailbox.to_string());
+    for (m, mailbox) in backlog {
         // Marked as a replay. Acting on a message *feels* like handling it, so the separate `ack`
         // step is easy to skip - and an unacked message then arrives again on every reconnect,
         // looking identical to a fresh duplicate. Saying "you have seen this and never acked it"
         // turns a silent repeat into a signal.
-        if send_msg(&mut tx, &m, true).await.is_err() {
+        if send_msg(&mut tx, &m, true, named(mailbox).as_deref()).await.is_err() {
             st.hub.release(&addr, conn_id);
             return;
         }
@@ -1711,8 +1786,12 @@ async fn drive(
                 }
             },
             msg = rx.recv() => match msg {
-                Some(m) => {
-                    if send_msg(&mut tx, &m, false).await.is_err() { break; }
+                Some(Push::Msg { msg, mailbox }) => {
+                    if send_msg(&mut tx, &msg, false, named(&mailbox).as_deref()).await.is_err() { break; }
+                }
+                Some(Push::Cursor { mailbox, up_to }) => {
+                    let frame = serde_json::json!({"frame": "cursor", "mailbox": mailbox, "up_to": up_to});
+                    if tx.send(Ws::Text(frame.to_string().into())).await.is_err() { break; }
                 }
                 None => break, // sender dropped: this address was force-claimed by another socket
             },
@@ -1743,8 +1822,12 @@ async fn send_msg(
     tx: &mut futures_util::stream::SplitSink<WebSocket, Ws>,
     m: &Message,
     replay: bool,
+    mailbox: Option<&str>,
 ) -> Result<(), axum::Error> {
     let mut v = serde_json::to_value(m).unwrap_or_else(|_| serde_json::json!({}));
+    if let (Some(mb), Some(o)) = (mailbox, v.as_object_mut()) {
+        o.insert("mailbox".into(), serde_json::Value::String(mb.to_string()));
+    }
     if replay {
         if let Some(o) = v.as_object_mut() {
             o.insert("replay".into(), serde_json::Value::Bool(true));

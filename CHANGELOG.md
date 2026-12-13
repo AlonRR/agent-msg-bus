@@ -22,6 +22,19 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Added
+
+- **Repo-mailbox membership** (design: `docs/session-mailboxes.md`, increment 1). `/sub` takes
+  `member_of=<repo address>`: the socket also reads that mailbox over its one connection. Mail sent
+  to the repo address is pushed to every live member, replay on connect carries the session's own
+  backlog and then the repo's, and an ack that moves the repo mailbox's cursor sends
+  `{"frame": "cursor", "mailbox", "up_to"}` to the other live members. Frames to a member gain
+  `mailbox`; a subscriber that sends no `member_of` sees the wire it always did. `/ack` takes an
+  optional `by`, the acking session's address, which leaves its own socket out of the cursor frame.
+  The membership lives on the connection only; nothing is stored.
+- `watch --member-of <addr>`, which passes the parameter, and the relay passes it upstream.
+  A broker without membership ignores it.
+
 ## [0.4.43] — 2026-12-13
 
 ### Added

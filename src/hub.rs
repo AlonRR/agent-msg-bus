@@ -21,11 +21,31 @@ use tokio::sync::mpsc;
 pub type ConnId = u64;
 
 pub struct Hub {
-    conns: Mutex<HashMap<String, (ConnId, mpsc::UnboundedSender<Message>)>>,
+    conns: Mutex<HashMap<String, Conn>>,
     /// Waking-mail feeds (`/pending/sub`), by connection. Kept apart from `conns` on purpose: a feed
     /// holds no address, so it never makes one live and never takes a mailbox's mail.
     feeds: Mutex<HashMap<ConnId, Feed>>,
     next_id: AtomicU64,
+}
+
+/// What a socket is pushed: a message, or news that a shared mailbox's cursor moved.
+#[derive(Clone, Debug)]
+pub enum Push {
+    /// A message, and the mailbox it was delivered from: the socket's own address, or the repo
+    /// mailbox it is a member of.
+    Msg { msg: Box<Message>, mailbox: String },
+    /// An ack moved the cursor of `mailbox` to `up_to`, so a member can drop what it counted.
+    Cursor { mailbox: String, up_to: String },
+}
+
+/// One live socket: who holds it, where its pushes go, and the repo mailbox it also reads, if any.
+///
+/// `member_of` is per connection and lives only as long as the socket does. Nothing is stored: a
+/// session that reconnects says it again, and a broker restart forgets nothing it needs.
+struct Conn {
+    id: ConnId,
+    tx: mpsc::UnboundedSender<Push>,
+    member_of: Option<String>,
 }
 
 /// One feed: the machine it watches, the kinds it wants (lower case), and where its lines go.
@@ -96,11 +116,15 @@ impl Hub {
     /// sockets on one address would each consume part of the other's mail - the same class of bug
     /// as the old machine-wide whoami file, where the second session to start silently took over
     /// the first one's identity and read its messages.
+    ///
+    /// `member_of` names a repo mailbox the socket also reads: it is then pushed that mailbox's mail
+    /// and its cursor moves, over this one connection.
     pub fn claim(
         &self,
         addr: &str,
         force: bool,
-    ) -> Option<(ConnId, mpsc::UnboundedReceiver<Message>)> {
+        member_of: Option<&str>,
+    ) -> Option<(ConnId, mpsc::UnboundedReceiver<Push>)> {
         let mut conns = self.conns.lock().unwrap();
         if conns.contains_key(addr) && !force {
             return None;
@@ -109,7 +133,7 @@ impl Hub {
         let (tx, rx) = mpsc::unbounded_channel();
         // A forced claim overwrites the old sender, which closes the previous socket's receiver and
         // ends that connection.
-        conns.insert(addr.to_string(), (id, tx));
+        conns.insert(addr.to_string(), Conn { id, tx, member_of: member_of.map(str::to_string) });
         Some((id, rx))
     }
 
@@ -117,7 +141,7 @@ impl Hub {
     /// force-displaced must not evict its replacement on the way out.
     pub fn release(&self, addr: &str, id: ConnId) {
         let mut conns = self.conns.lock().unwrap();
-        if conns.get(addr).map(|(held, _)| *held == id).unwrap_or(false) {
+        if conns.get(addr).map(|c| c.id == id).unwrap_or(false) {
             conns.remove(addr);
         }
     }
@@ -149,21 +173,42 @@ impl Hub {
     /// Best-effort by design: anything not delivered here is still in the store and replays on the
     /// recipient's next connect. Delivery is never assumed from a successful push - only from an
     /// explicit ack.
-    pub fn deliver_to(&self, msg: &Message, targets: &[String]) -> usize {
+    pub fn deliver_to(&self, msg: &Message, targets: &[(String, String)]) -> usize {
         let conns = self.conns.lock().unwrap();
         let mut sent = 0;
-        for addr in targets {
+        for (addr, mailbox) in targets {
             // A sender is never pushed its own message, except a reminder it set for itself.
             if addr == &msg.from && !msg.is_reminder() {
                 continue;
             }
-            if let Some((_, tx)) = conns.get(addr) {
-                if tx.send(msg.clone()).is_ok() {
+            if let Some(c) = conns.get(addr) {
+                let push = Push::Msg { msg: Box::new(msg.clone()), mailbox: mailbox.clone() };
+                if c.tx.send(push).is_ok() {
                     sent += 1;
                 }
             }
         }
         sent
+    }
+
+    /// Every live socket with the repo mailbox it said it is a member of, or `None`. Sorted, so a
+    /// caller's decisions do not depend on map order.
+    pub fn live_members(&self) -> Vec<(String, Option<String>)> {
+        let mut v: Vec<(String, Option<String>)> =
+            self.conns.lock().unwrap().iter().map(|(a, c)| (a.clone(), c.member_of.clone())).collect();
+        v.sort();
+        v
+    }
+
+    /// Tell each of `addrs` that `mailbox`'s cursor moved to `up_to`. Sockets that are gone are
+    /// skipped: a member that reconnects is replayed from the cursor and never needs the news.
+    pub fn send_cursor(&self, addrs: &[String], mailbox: &str, up_to: &str) {
+        let conns = self.conns.lock().unwrap();
+        for addr in addrs {
+            if let Some(c) = conns.get(addr) {
+                let _ = c.tx.send(Push::Cursor { mailbox: mailbox.to_string(), up_to: up_to.to_string() });
+            }
+        }
     }
 
     /// Live addresses this message would reach if aliases did not exist.

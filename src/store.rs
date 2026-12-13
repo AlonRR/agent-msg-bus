@@ -599,7 +599,7 @@ impl Store {
     }
 
     /// The reading position of a mailbox (its owner, not an alias): "" before it has one.
-    fn cursor_of(&self, owner: &str) -> Result<String> {
+    pub fn cursor_of(&self, owner: &str) -> Result<String> {
         let found: Option<String> = self
             .conn
             .query_row("SELECT up_to FROM cursors WHERE addr = ?1", params![owner], |r| r.get(0))
