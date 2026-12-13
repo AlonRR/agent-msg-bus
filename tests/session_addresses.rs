@@ -614,7 +614,12 @@ async fn a_new_relay_in_front_of_a_new_broker_opens_the_gate() {
     let r = rig_with_relay(NEW, relay_says("0.5.0")).await;
     let banner = session_start(&r).await;
     assert!(banner.contains(&format!("This session's address is `{SESSION}`")), "{banner}");
-    assert!(!banner.contains("older than"), "{banner}");
+    // The gate's own reasons, not any "older than": a client newer than its broker is told so
+    // by the version notice, which is right and has nothing to do with the gate.
+    assert!(
+        !banner.contains("to use session addresses") && !banner.contains("session addresses need"),
+        "{banner}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
