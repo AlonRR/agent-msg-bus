@@ -111,6 +111,13 @@ broker's `/health` reports 0.5.0 or later, so **upgrade the broker first**. Unti
 
 - **The gate is one constant**, `hook::SESSION_ADDRESS_MIN_BROKER`, checked by the hook, `whoami`,
   `read`/`ack` of a session-shaped name, and the relay.
+- **The client checks the relay too.** The hook, `whoami`, `read`/`ack` and `watch` ask the machine's
+  relay `/health` as well, and use session addresses only when it also reports 0.5.0 or later. After
+  upgrading the broker, **restart the relay** (a decision for its machine): until then sessions keep
+  the repo address and the banner names the relay as the reason.
+- **Read-only sessions drain.** The drain clock of a session address that was registered with its repo
+  runs from its last register, read, ack or socket event, so a session that never subscribes is drained
+  too once it has been quiet for `--drain-after`.
 - **The relay** asks its upstream's `/health` before every connect that carries `member_of`, and does
   not connect below the gate: it sends the session a `_relay` frame `upstream_too_old` naming the
   broker's version and retries (1 s, doubling to 30 s) until it is upgraded. A subscription with no

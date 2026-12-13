@@ -327,15 +327,27 @@ Built in the 0.5.0 address-derivation change (`CHANGELOG.md`, Unreleased). The c
   until the release commit), no `--member-of` subscription connects through a relay, whatever the
   broker could do. `watch`'s default membership is dropped on a broker that reports itself below the
   gate, so the old fallback name `<repo>.<8 hex>` still connects.
-- **Never-subscribed sessions.** A session address that only polls with `read` is never subscribed,
+- **Never-subscribed sessions (closed by the follow-up below).** A session address that only polls with `read` is never subscribed,
   so it has no drain clock: if it ends with mail unread, that mail waits under its own name and no
   later session reads it. This is v0.3.0's stranding again for sessions that do not run `watch`,
   which the standing decision (do not arm a watch) makes the default until the mod's held watch
   (increment 5) subscribes every session.
-- **`ack`'s `by` defaults to the address given**, so `ack <repo address> <id>` records the repo
+- **`ack`'s `by` defaulted to the address given (changed in the follow-up below)**, so `ack <repo address> <id>` records the repo
   address as the handler of a drained copy; pass `--by <session address>` for that.
-- **The hook gates on the broker only.** A relay that predates `member_of` passing drops it without
+- **The hook gated on the broker only (closed by the follow-up below).** A relay that predates `member_of` passing drops it without
   a word (the design's "relay that drops `member_of`" risk); the hook cannot see that.
 - **Left for later.** The hook does not register the repo address itself (a fourth broker call would
   not fit the hook's deadline budget); the broker registers it when a member subscribes.
 
+
+### Increment 3, follow-up: the relay in the gate, read-only drains, `ack --by`
+
+- **The gate covers the relay.** The client opens the gate only if the broker and the relay (when it
+  answers `/health`) are both at or above `SESSION_ADDRESS_MIN_BROKER`. A relay that cannot be reached
+  is not in use and does not close it. A relay with no version closes it.
+- **The drain clock is the last activity.** `register` with the repo's name makes a session address
+  drainable; register, `/messages`, `/ack`, and `/sub` open and close each stamp `disconnected_at`
+  (wall clock), unless a socket is live. This closes the gap noted above for sessions that never
+  subscribe. The clock moves only on those events, so a session that reads once and is then silent
+  drains `--drain-after` after that read.
+- **`ack` defaults `--by` to the caller's session address**, falling back to the address argument.

@@ -28,6 +28,18 @@ This is the change that makes the next release **0.5.0**: a session's address is
 It is not released yet (the version in `Cargo.toml` is still 0.4.x), so nothing here takes effect
 against a real broker until the release commit moves the version and the broker is upgraded.
 
+- **The relay is in the gate.** A session's `watch` connects through the machine's relay, and a relay
+  older than 0.5.0 drops `member_of`. The hook, `whoami`, `read`/`ack` and `watch`'s default
+  membership therefore open only when the broker **and** the relay (when it answers) report 0.5.0 or
+  later. A relay with no version, or an older one, shuts the gate, and the banner and `whoami` say
+  `relay <v> is older than 0.5.0; restart it to use session addresses`.
+- **A session that only polls drains too.** A session address registered with its repo's name (the
+  hook does) is drainable though it never subscribes. Its clock runs from its last activity of any
+  kind (register, `read`, `ack`, a `/sub` opening or closing), kept in wall-clock time in the store;
+  a live socket holds it open. A returning registration takes the name back, as a subscription does.
+- **`ack --by` defaults to this session's own address** (as `whoami` derives it), so `ack <repo> <id>`
+  records the session as the handler of a drained copy. With no session address to derive, the
+  address argument is used, as before.
 - **Session addresses** (design: `docs/session-mailboxes.md`, increment 3). The SessionStart hook and
   `whoami` derive `<machine>/<repo>.<8 lower-case hex>` from the Claude Code session id, a member of
   the repo address `<machine>/<repo>`, exactly the shape the broker drains. A pin (`pin`,

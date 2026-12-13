@@ -749,7 +749,7 @@ fn main() {
                 let repo = agent_msg_bus::hook::repo_of_session_address(addr)?;
                 let (url, token, ca_file) = resolve_conn(&cli);
                 let client = Client::configured(&url, &token, std::time::Duration::from_secs(5), &ca_file).ok()?;
-                (!matches!(client.session_gate(), agent_msg_bus::hook::Gate::Closed(_))).then_some(repo)
+                (!matches!(full_gate(&client, &relay), agent_msg_bus::hook::Gate::Closed(_))).then_some(repo)
             });
             watch(&relay, addr, fallback.clone(), member_of)
         }
@@ -1045,7 +1045,7 @@ fn whoami(cli: &Cli, json: bool) {
     // honoured. A broker that cannot be asked is not an open gate: the repo address, as before.
     let (url, token, ca_file) = resolve_conn(cli);
     let client = cli_client(&url, &token, &ca_file);
-    let gate = client.session_gate();
+    let gate = full_gate(&client, &cfg.relay);
     let identity = agent_msg_bus::hook::derive_identity(
         &cfg.machine,
         &cwd,
@@ -1127,7 +1127,7 @@ fn whoami(cli: &Cli, json: bool) {
     println!("address : {addr}{origin}");
     if let agent_msg_bus::hook::Gate::Closed(why) = &gate {
         if !pinned && agent_msg_bus::hook::session_suffix(&session).is_some() {
-            println!("sessions: not used: the broker {why}, so this session keeps the repo address");
+            println!("sessions: not used: {}, so this session keeps the repo address", agent_msg_bus::hook::gate_reason_text(why));
         }
     }
     if let Some(f) = &fallback {
@@ -1430,12 +1430,38 @@ fn interval_secs(s: &str) -> u64 {
 /// address's shape, the caller did not say `--no-repo`, and the broker serves session addresses.
 /// Everything else (a repo address, a pin, an older or unreachable broker) is `None`, and the
 /// command does what it always did. Only a session-shaped name asks the broker its version.
+/// The gate as the CLI sees it: the broker it talks to and, when one answers, the machine's relay.
+fn full_gate(c: &Client, relay: &str) -> agent_msg_bus::hook::Gate {
+    use agent_msg_bus::hook::{combined_gate, relay_gate, relay_health};
+    let relay = relay_health(relay, std::time::Duration::from_secs(2));
+    combined_gate(c.session_gate(), relay_gate(relay.as_ref()))
+}
+
+/// Where this machine's relay listens, as the config says (else the documented port).
+fn relay_addr() -> String {
+    agent_msg_bus::hook::load_config().map(|c| c.relay).unwrap_or_else(|| "127.0.0.1:9451".to_string())
+}
+
+/// This session's own session address (`<machine>/<repo>.<8 hex>`), derived as `whoami` derives it,
+/// or `None` when it has none: no session id, a pin, no config, or a gate that is not open.
+fn own_session_address(c: &Client) -> Option<String> {
+    let cfg = agent_msg_bus::hook::load_config()?;
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok()?;
+    agent_msg_bus::hook::session_suffix(&session)?;
+    if full_gate(c, &cfg.relay) != agent_msg_bus::hook::Gate::Open {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?.to_string_lossy().to_string();
+    let id = agent_msg_bus::hook::derive_identity(&cfg.machine, &cwd, &session, true);
+    id.member_of.is_some().then_some(id.address)
+}
+
 fn covered_repo(c: &Client, addr: &str, no_repo: bool) -> Option<String> {
     if no_repo {
         return None;
     }
     let repo = agent_msg_bus::hook::repo_of_session_address(addr)?;
-    (c.session_gate() == agent_msg_bus::hook::Gate::Open).then_some(repo)
+    (full_gate(c, &relay_addr()) == agent_msg_bus::hook::Gate::Open).then_some(repo)
 }
 
 fn run_client(cli: &Cli) {
@@ -1537,7 +1563,12 @@ fn run_client(cli: &Cli) {
             }
         }
         Cmd::Ack { addr, up_to_id, by, no_repo } => {
-            let by = by.as_deref().unwrap_or(addr);
+            // Who handled it: this session's own address, whichever mailbox it acks, so `ack <repo>
+            // <id>` records the session and not the repo. `--by` wins. With no session address to
+            // derive (no session id, a pin, a broker that does not serve them) the address argument
+            // stands, as before.
+            let derived = by.is_none().then(|| own_session_address(&c)).flatten();
+            let by = by.as_deref().or(derived.as_deref()).unwrap_or(addr);
             match covered_repo(&c, addr, *no_repo) {
                 Some(repo) => c
                     .ack_covering(addr, &repo, up_to_id, by)

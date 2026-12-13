@@ -245,6 +245,54 @@ pub fn broker_gate(health: Option<&serde_json::Value>) -> Gate {
     }
 }
 
+/// The gate, from the answer of the machine's relay `/health`. A session's `watch` connects through
+/// the relay, and a relay older than `SESSION_ADDRESS_MIN_BROKER` drops `member_of`, so it counts
+/// as much as the broker does. `None` (nothing answered) is `Unreachable`, which `combined_gate`
+/// does not hold against the broker: a relay nobody asked is not "in use".
+pub fn relay_gate(health: Option<&serde_json::Value>) -> Gate {
+    let Some(h) = health else { return Gate::Unreachable };
+    let (a, b, c) = SESSION_ADDRESS_MIN_BROKER;
+    let need = format!("{a}.{b}.{c}");
+    match h.get("version").and_then(|v| v.as_str()) {
+        None => Gate::Closed(format!(
+            "the relay reports no version, so it predates {need}; restart it to use session addresses"
+        )),
+        Some(v) => match crate::update::version_triple(v) {
+            Some(t) if t >= SESSION_ADDRESS_MIN_BROKER => Gate::Open,
+            Some(_) => Gate::Closed(format!("relay {v} is older than {need}; restart it to use session addresses")),
+            None => Gate::Closed(format!(
+                "the relay's version `{v}` cannot be put in order; restart it to use session addresses"
+            )),
+        },
+    }
+}
+
+/// Open only if the broker is open and the relay, when one answered, is too. A relay that cannot be
+/// reached is not in use, so it neither opens nor closes anything; the broker's verdict stands.
+/// Either side closed: closed, with the reason of the broker first (it is the one that is checked
+/// first), else the relay's.
+pub fn combined_gate(broker: Gate, relay: Gate) -> Gate {
+    match (broker, relay) {
+        (Gate::Open, Gate::Closed(why)) => Gate::Closed(why),
+        (other, _) => other,
+    }
+}
+
+/// What the machine's relay says on `/health`, or `None`. One short GET; the relay is local.
+pub fn relay_health(relay: &str, timeout: Duration) -> Option<serde_json::Value> {
+    ureq::get(&format!("http://{relay}/health")).timeout(timeout).call().ok().and_then(|r| r.into_json().ok())
+}
+
+/// The reason for a closed gate, as a sentence that starts a clause about the broker or the relay.
+/// A broker reason reads "it is X ...", so it is introduced; a relay one already names itself.
+pub fn gate_reason_text(why: &str) -> String {
+    if why.starts_with("relay ") || why.starts_with("the relay") {
+        why.to_string()
+    } else {
+        format!("the broker: {why}")
+    }
+}
+
 /// The 8 characters of a Claude Code session id that name its mailbox: lower-case hex, exactly 8.
 /// `None` for an id that is not that (empty, short, or not hex), because the broker drains only the
 /// shape `<repo>.<8 lower-case hex>` (`store::is_session_address_of`) and a name outside it would
@@ -566,11 +614,7 @@ pub fn run() -> ! {
     // whole delivery path can be silently absent. The body is kept rather than discarded, because
     // it also carries the relay's build.
     let t = Instant::now();
-    let relay_health: Option<serde_json::Value> = ureq::get(&format!("http://{}/health", cfg.relay))
-        .timeout(RELAY_TIMEOUT)
-        .call()
-        .ok()
-        .and_then(|r| r.into_json().ok());
+    let relay_health: Option<serde_json::Value> = relay_health(&cfg.relay, RELAY_TIMEOUT);
     steps.push(("relay", t.elapsed().as_millis()));
     let relay_ok = relay_health.is_some();
     let relay_version = relay_health
@@ -642,7 +686,7 @@ pub fn run() -> ! {
     // asked, it is the repo address with the old fallback, exactly as before: a session address
     // against a broker that does not fan repo mail out would lose that mail silently.
     // A pin is an explicit declaration of identity and is never swapped for anything else.
-    let gate = broker_gate(broker_health.as_ref());
+    let gate = combined_gate(broker_gate(broker_health.as_ref()), relay_gate(relay_health.as_ref()));
     let identity = derive_identity(&cfg.machine, &payload.cwd, &payload.session_id, gate == Gate::Open);
     let addr = identity.address.clone();
     let pinned = identity.pinned;
@@ -667,6 +711,13 @@ pub fn run() -> ! {
     // was simply never updated. `watch` reconnects internally, and it is also the only path that can
     // fall back to the disambiguated name when this repo's address is already held.
     let watch_cmd = monitor_watch_command_for(&me, &identity);
+    let gate_note = match &gate {
+        Gate::Closed(why) if !identity.pinned && session_suffix(&payload.session_id).is_some() => format!(
+            "\nSession addresses are not in use: {}, so this session keeps the repo address.\n",
+            gate_reason_text(why)
+        ),
+        _ => String::new(),
+    };
     let identity_note = if let Some(repo) = &identity.member_of {
         format!(
             "\nThis is a SESSION address: it names this session alone, so no other session can \
@@ -676,9 +727,9 @@ pub fn run() -> ! {
              replies should name `{addr}`.\n\
              ⚠ The `Nothing is lost by not subscribing` note below is about the repo address. A \
              session address is read by this session alone: if it ends with mail unread, that mail \
-             waits under `{addr}` and no later session reads it unless it asks for that name. It \
-             moves to `{repo}` only if this session was subscribed (`watch ... --member-of`) and the \
-             broker runs the drain (`serve --drain-after`), once the grace has passed.\n"
+             waits under `{addr}` until the broker's drain (`serve --drain-after`) moves it to \
+             `{repo}`, once the session has been quiet for the grace. Without the drain it waits \
+             there and no later session reads it unless it asks for that name.\n"
         )
     } else if pinned {
         format!(
@@ -724,7 +775,7 @@ pub fn run() -> ! {
     emit(&format!(
         "{address_note}{stale}agent-msg-bus is available. This session's address is `{addr}` and it is registered \
          with the broker at {}.\n\
-         {identity_note}\
+         {identity_note}{gate_note}\
          \n\
          {subscribe}\
          \n\

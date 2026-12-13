@@ -32,6 +32,10 @@ const WAIT: Duration = Duration::from_secs(8);
 static N: AtomicU32 = AtomicU32::new(0);
 
 struct Rig {
+    state: AppState,
+    /// The relay the config names, and the queries its stub was asked to `/sub` with.
+    relay: String,
+    subs: Arc<Mutex<Vec<String>>>,
     base: String,
     home: PathBuf,
     cwd: PathBuf,
@@ -40,6 +44,13 @@ struct Rig {
 /// A broker that reports `version`, a scratch home whose config points at it (the relay is the
 /// broker's own port: the hook asks it only for `/health`), and a working folder named `thing`.
 async fn rig(version: &'static str) -> Rig {
+    rig_with_relay(version, None).await
+}
+
+/// `rig`, with the config's relay pointed at a stub that answers `/health` with `relay_health`
+/// (`None`: the real broker's port, as `rig` always did). The stub also keeps the query of every
+/// `/sub` it is asked for, in `subs`, and refuses it, which is enough to see what `watch` asked for.
+async fn rig_with_relay(version: &'static str, relay_health: Option<serde_json::Value>) -> Rig {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("amb-sessaddr-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir); // never inherit an earlier run's files
@@ -56,13 +67,31 @@ async fn rig(version: &'static str) -> Rig {
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, common::app_reporting(state, version)).await.unwrap() });
+    let served = state.clone();
+    tokio::spawn(async move { axum::serve(listener, common::app_reporting(served, version)).await.unwrap() });
     let base = format!("http://127.0.0.1:{port}");
+    let mut relay = format!("127.0.0.1:{port}");
+    let subs = Arc::new(Mutex::new(Vec::new()));
+    if let Some(health) = relay_health {
+        let seen = subs.clone();
+        let stub = axum::Router::new()
+            .route("/health", axum::routing::get(move || async move { axum::Json(health) }))
+            .route(
+                "/sub",
+                axum::routing::get(move |axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                    seen.lock().unwrap().push(q.unwrap_or_default());
+                    axum::http::StatusCode::NOT_FOUND
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        relay = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(l, stub).await.unwrap() });
+    }
     let config = serde_json::json!({
-        "url": base, "machine": "machine-a", "token": TOKEN, "relay": format!("127.0.0.1:{port}"),
+        "url": base, "machine": "machine-a", "token": TOKEN, "relay": relay,
     });
     std::fs::write(home.join(".agent-msg-bus").join("config.json"), config.to_string()).unwrap();
-    Rig { base, home, cwd }
+    Rig { state, base, home, cwd, relay, subs }
 }
 
 fn command(rig: &Rig) -> Command {
@@ -420,7 +449,15 @@ async fn relay_for(r: &Rig) -> String {
     };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
-    tokio::spawn(async move { axum::serve(l, agent_msg_bus::relay::app(rstate)).await.unwrap() });
+    // The real relay behind a `/health` of a 0.5.0 build, as the broker is: the gate asks the relay
+    // `watch` connects through, and this build is still 0.4.x until the release commit.
+    let fronted = axum::Router::new()
+        .route(
+            "/health",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({"ok": true, "role": "relay", "version": NEW})) }),
+        )
+        .fallback_service(agent_msg_bus::relay::app(rstate));
+    tokio::spawn(async move { axum::serve(l, fronted).await.unwrap() });
     relay
 }
 
@@ -534,4 +571,145 @@ async fn whoami_never_offers_to_migrate_a_live_sessions_mailbox() {
         }
     }
     sockets.clear();
+}
+
+// ---- the relay is in the gate --------------------------------------------------------------------
+//
+// A session's `watch` connects through the machine's relay, and a relay older than 0.5.0 drops
+// `member_of`. So the gate is open only if the broker AND the relay in use are new enough; a broker
+// at 0.5.0 behind a relay nobody restarted must keep every session on the repo address.
+
+const OLD_RELAY: &str = "0.4.42";
+
+fn relay_says(v: &str) -> Option<serde_json::Value> {
+    Some(serde_json::json!({"ok": true, "role": "relay", "version": v}))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_broker_behind_an_old_relay_keeps_the_hook_on_the_repo_address_and_says_why() {
+    let r = rig_with_relay(NEW, relay_says(OLD_RELAY)).await;
+    let banner = session_start(&r).await;
+    assert!(banner.contains(&format!("This session's address is `{REPO}`")), "{banner}");
+    assert!(!banner.contains("--member-of"), "membership offered through a relay that drops it: {banner}");
+    assert!(
+        banner.contains(&format!("relay {OLD_RELAY} is older than 0.5.0; restart it to use session addresses")),
+        "the banner does not say why: {banner}"
+    );
+    let rows = known(&r).await;
+    assert!(!rows.iter().any(|k| k.addr == SESSION), "a session address was registered: {rows:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_reports_no_version_closes_the_gate() {
+    let r = rig_with_relay(NEW, Some(serde_json::json!({"ok": true, "role": "relay"}))).await;
+    let banner = session_start(&r).await;
+    assert!(banner.contains(&format!("This session's address is `{REPO}`")), "{banner}");
+    assert!(banner.contains("relay reports no version") && banner.contains("restart it"), "{banner}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_relay_in_front_of_a_new_broker_opens_the_gate() {
+    let r = rig_with_relay(NEW, relay_says("0.5.0")).await;
+    let banner = session_start(&r).await;
+    assert!(banner.contains(&format!("This session's address is `{SESSION}`")), "{banner}");
+    assert!(!banner.contains("older than"), "{banner}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoami_names_the_old_relay_and_keeps_the_repo_address() {
+    let r = rig_with_relay(NEW, relay_says(OLD_RELAY)).await;
+    let v = json(&r, &["whoami", "--json"]).await;
+    assert_eq!(v["address"], REPO, "{v}");
+    assert_eq!(v["member_of"], serde_json::Value::Null, "{v}");
+    let (ok, out, err) = run(&r, &["whoami"]).await;
+    assert!(ok, "{out}{err}");
+    assert!(out.contains(&format!("relay {OLD_RELAY} is older than 0.5.0; restart it")), "{out}");
+}
+
+/// `read` and `ack` of a session address cover the repo mailbox only through a relay that carries
+/// the membership: an old relay would never push the repo mail, so the client must not pretend.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_and_ack_do_not_cover_the_repo_mailbox_behind_an_old_relay() {
+    let r = rig_with_relay(NEW, relay_says(OLD_RELAY)).await;
+    register_both(&r).await;
+    send(&r, REPO, "shared").await;
+    let own = send(&r, SESSION, "mine").await;
+    let v = json(&r, &["read", SESSION, "--unread", "--json"]).await;
+    assert_eq!(v["messages"].as_array().unwrap().len(), 1, "the repo mailbox was read through an old relay: {v}");
+    let (ok, out, err) = run(&r, &["ack", SESSION, &own]).await;
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains(&format!("acked {REPO} up to")), "the repo cursor was moved: {out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_adds_no_membership_through_an_old_relay() {
+    let r = rig_with_relay(NEW, relay_says(OLD_RELAY)).await;
+    let relay = r.relay.clone();
+    let (mut child, _rx) = spawn_watch(&r, &relay, &[SESSION]);
+    let deadline = std::time::Instant::now() + WAIT;
+    while r.subs.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "watch never reached the relay");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = child.kill();
+    let q = r.subs.lock().unwrap()[0].clone();
+    assert!(q.contains("addr=") && !q.contains("member_of"), "membership sent to an old relay: {q}");
+}
+
+// ---- ack's default `by` --------------------------------------------------------------------------
+
+/// `ack <repo> <id>` is what a session does with repo mail, and the broker records `by` on a drained
+/// copy as who handled it. It must be this session's own address, not the repo's.
+#[tokio::test(flavor = "multi_thread")]
+async fn ack_of_the_repo_mailbox_records_this_session_as_the_handler_by_default() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    let base = r.base.clone();
+    let gone = "machine-a/thing.eeeeeeee";
+    let reg = Client::new(&base, TOKEN);
+    blocking(move || reg.register(gone, "x", "machine-a", "thing", "/x", 2).unwrap()).await;
+    send(&r, gone, "left behind").await;
+    let drained =
+        agent_msg_bus::server::sweep_drains(&r.state, time::OffsetDateTime::now_utc() + time::Duration::minutes(40), Duration::from_secs(30 * 60));
+    assert!(drained.contains(&gone.to_string()), "{drained:?}");
+    let (unread, _) = {
+        let c = Client::new(&base, TOKEN);
+        blocking(move || c.read_unread(REPO, 10).unwrap()).await
+    };
+    let copy = unread.iter().find(|m| m.drained_from.as_deref() == Some(gone)).expect("no drained copy").id.clone();
+
+    let (ok, out, err) = run(&r, &["ack", REPO, &copy]).await;
+    assert!(ok, "{out}{err}");
+    let by = {
+        let c = Client::new(&base, TOKEN);
+        let id = copy.clone();
+        blocking(move || c.read(REPO, None, 20).unwrap().into_iter().find(|m| m.id == id).unwrap().handled_by).await
+    };
+    assert_eq!(by.as_deref(), Some(SESSION), "the handler recorded was not this session");
+
+    // An explicit --by still wins.
+    let (ok, _, err) = run(&r, &["ack", REPO, &copy, "--by", OTHER]).await;
+    assert!(ok, "{err}");
+}
+
+/// With no session address to derive (no session id), the address argument is the handler, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn ack_without_a_derivable_session_address_falls_back_to_the_address_argument() {
+    let r = rig(NEW).await;
+    register_both(&r).await;
+    let base = r.base.clone();
+    let gone = "machine-a/thing.eeeeeeee";
+    let reg = Client::new(&base, TOKEN);
+    blocking(move || reg.register(gone, "x", "machine-a", "thing", "/x", 2).unwrap()).await;
+    send(&r, gone, "left behind").await;
+    agent_msg_bus::server::sweep_drains(&r.state, time::OffsetDateTime::now_utc() + time::Duration::minutes(40), Duration::from_secs(30 * 60));
+    let copy = {
+        let c = Client::new(&base, TOKEN);
+        blocking(move || c.read_unread(REPO, 10).unwrap().0.into_iter().find(|m| m.drained_from.is_some()).unwrap().id).await
+    };
+    let (ok, out, err) = run_as(&r, "", &["ack", REPO, &copy]).await;
+    assert!(ok, "{out}{err}");
+    let c = Client::new(&base, TOKEN);
+    let by = blocking(move || c.read(REPO, None, 20).unwrap().into_iter().find(|m| m.id == copy).unwrap().handled_by).await;
+    assert_eq!(by.as_deref(), Some(REPO));
 }
