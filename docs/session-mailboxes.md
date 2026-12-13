@@ -47,10 +47,10 @@ problem 1.
 - **Every session reads both** its own mailbox and its repo mailbox. Mail for one session goes to
   its session address. Mail for "whoever works in this repo" goes to the repo address.
 - **A session's footer names its session address**, so replies come back to the session that
-  asked (see the open choice on footers).
+  asked (D68 (a)).
 - **Pinned addresses are unchanged.** A pin (`agent-msg-bus pin`, or `AMB_ADDRESS` from a launcher)
   wins over anything derived (read: `src/hook.rs:derive_address`, `apply_requested_address`). A
-  pinned session uses its pin as its session mailbox (see the open choice on draining pins).
+  pinned session uses its pin as its session mailbox and never drains (D70 (a)).
 - **When a session is gone** (no live connection for the grace period), the broker files its
   unread mail into the repo mailbox and points the dead name at the repo mailbox. Nothing is
   stranded: the next session in the repo sees it.
@@ -116,7 +116,7 @@ A session mailbox drains once it has had **no live socket for the grace period**
   the broker, so it is the broker's clock that matters.
 
 A session that is only asleep (a laptop in Modern Standby, a relay restart, a network blip) comes
-back within the grace period and keeps its mail. See the open choice on grace length.
+back within the grace period and keeps its mail. The grace is 30 minutes (D66 (b)).
 
 ### How: not `migrate`
 
@@ -142,8 +142,32 @@ The drain instead, in one store transaction:
 ### The cases
 
 - **The session returns after a drain.** Its `/sub` finds the alias. The broker removes the alias
-  and the session takes its name back. The re-filed copies stay in the repo mailbox, which the
-  session reads anyway (see the open choice). Nothing is lost and nothing is shown twice.
+  and the session takes its name back. The re-filed copies stay in the repo mailbox (D67 (a)).
+  Reading that mailbox is not enough: another session may have acked a copy, and maybe acted on
+  it, while this one was away, and the shared cursor then hides it. So the broker tells the
+  returning session what was drained (next section).
+
+### Telling a returning session what was drained
+
+Alon, 13 Dec 2026, on D67: a session that comes back must know to look, because another session
+may already have seen its mail and acted on it.
+
+- **Who handled a copy is recorded.** `/ack` gains an optional `by` (the acking session's own
+  address; the CLI and mod send it). When an ack on the repo mailbox passes a copy that has
+  `drained_from`, the store sets `handled_by` and `handled_at` on that copy. Today an ack records
+  only a cursor, so without this nobody could say which session took it (read: the
+  stored-mail-shows-senders-not-readers note in the token-binding work).
+- **On take-back, the broker sends the returning session a `drained` notice.** It is an ordinary
+  stored message of kind `drained` from `broker/drain` to the session address, like `receipt`
+  notices from `broker/receipt`, so it survives a restart and is acked like any message. Its body
+  lists each copy drained from this session: original id, copy id, sender, kind, subject, and
+  either `unread` or `handled by <address> at <time>`. No message bodies.
+- **The full copies stay readable.** `read <session address> --drained` lists every copy with
+  `drained_from` = that address, acked or not, with `handled_by`, from the stored log.
+- **The session that handled one knows it was not its own.** `read` shows `drained from <address>`
+  on a copy, so it can reply, or leave a note for the addressee, instead of silently taking over.
+- **No notice if nothing was drained**, and none for a session that never returns: its mail is the
+  repo's, which is the point of the drain.
 - **Mail arrives for an already-drained address.** It resolves to the repo mailbox through the
   alias, from the moment it is stored.
 - **Two sessions start at once.** Different session ids mean different addresses, so nothing
@@ -171,7 +195,7 @@ The drain instead, in one store transaction:
 - **The band shows both mailboxes**: the session's own count, and the repo's count labelled as
   shared. A `cursor` frame updates the shared count when another session acks.
 - **Waking**: own mail wakes as today (`wakeKinds`, the warm/cold rule in `register.tsx`). For
-  repo mail, see the open choice.
+  repo mail, the broker marks one live member to wake (D69 (c)); a `drained` notice, see D72.
 - **`identify`** (read: `register.tsx:identify`, via `whoami --json`) returns both addresses.
   `whoami --json` gains `repo_address` (inferred shape; `tests/json_output.rs` pins the JSON and
   must be extended first).
@@ -210,7 +234,8 @@ Each one ships alone and is tested alone.
    `mailbox` field on frames, and `cursor` frames. Additive: sessions on the repo address can be
    members of themselves. A patch release.
 2. **Broker: drain.** A disconnect timestamp, the sweep, re-filing, the alias, take-back on
-   return, and `original_id` for withdraw, replace and status. Behind `serve --drain-after <dur>`,
+   return, `original_id` for withdraw, replace and status, `handled_by` on acked copies, and the
+   `drained` notice on take-back. Behind `serve --drain-after <dur>`,
    off by default. A patch release.
 3. **Client and hook: session addresses.** Derivation of `<repo>.<id8>`, `watch --member-of`,
    `register` with the repo, read and ack across both mailboxes, footers, and the broker-version
@@ -226,6 +251,10 @@ Each one ships alone and is tested alone.
   min-cursor replay.
 - Store: mail to a drained address lands in the repo mailbox. A returning session takes its name
   back, and the re-filed copies stay where they are.
+- Store: an ack with `by` that passes a drained copy sets `handled_by` and `handled_at`; one
+  without `by` sets neither, and nothing else changes.
+- Server: a session that returns after a drain receives one `drained` notice listing each copy as
+  unread or handled by whom; a session with nothing drained receives none.
 - Server: one message to the repo address reaches every live member's socket. Replay on connect
   carries both backlogs, each frame naming its mailbox.
 - Server: an ack on the repo mailbox sends a `cursor` frame to every other live member.
@@ -242,7 +271,7 @@ Each one ships alone and is tested alone.
 
 - **Silent loss if repo fan-out fails** (an old broker, or a relay that drops `member_of`). The
   version gate covers the broker. The relay needs the same check through its `/health`.
-- **Duplicate work** if every live session wakes for one repo request (see the open choice).
+- **Duplicate work** if every live session wakes for one repo request (avoided by D69 (c): one member wakes).
 - **Message ids change on drain.** A reply that cites the original id must still resolve. Keep
   `original_id`, and show it in `read`.
 - **A crashed session and an asleep one look alike** to the broker until the grace period ends.
@@ -252,48 +281,23 @@ Each one ships alone and is tested alone.
 - **Broker load:** one held socket per live session, instead of a new connection per minute.
   Inferred to be smaller in total, not measured on the broker.
 
-## Open choices for Alon
+## Decisions
 
-**Grace length.** How long a session may be gone before its mail drains.
-- 10 minutes: mail reaches another session soonest. A relay restart with backoff, or a short
-  sleep, can drain a live session.
-- 30 minutes: covers relay restarts and short sleeps. A dead session's mail waits up to 30
-  minutes plus the 150 s stale limit.
-- 2 hours: covers a lunch-length laptop sleep. A dead session's mail waits up to 2 hours.
-- **Recommended: 30 minutes**, settable with `serve --drain-after`.
+Decided by Alon on 13 Dec 2026, with the D65 (e) choice of this design.
 
-**A returning session's drained mail.**
-- It stays in the repo mailbox: simple, and the session reads that mailbox anyway. Another
-  session may have acked it by then.
-- The unacked copies move back to the session mailbox: the mail returns to its addressee, at the
-  cost of a second re-file and a second id change.
-- **Recommended: it stays.**
+- **D66 (b): grace 30 minutes**, settable with `serve --drain-after <dur>`. Covers relay restarts
+  and short sleeps; a dead session's mail waits up to 30 minutes plus the 150 s stale limit.
+- **D67 (a): a returning session's drained mail stays in the repo mailbox.** With it, the returning
+  session is told what was drained and who handled it (see *Telling a returning session what was
+  drained*), because another session may have acked and acted on it in the meantime.
+- **D68 (a): footers carry the session address only** (`bus: <session address>`). Replies reach the
+  session, and drain to the repo if it is gone.
+- **D69 (c): repo mail wakes one member.** The broker marks one live member per message (for
+  example the longest-connected) with `wake: true`; the others show it on the band.
+- **D70 (a): pinned addresses never drain.** A pinned address with unread mail and no live socket
+  is listed by `peers`.
+- **D71 (a): roll out in steps**: broker increments 1 and 2 with the drain off, then this
+  workstation's clients, mod and relay, then the drain on, then the laptop and the containers.
+  Each step can be rolled back alone.
 
-**Footer form.**
-- `bus: <session address>` only: replies reach the session, and drain to the repo if it is gone.
-- Both addresses: the reader picks, but it is longer and leaves room to guess.
-- The repo address only: today's behaviour, which gives up per-session replies.
-- **Recommended: the session address only.**
-
-**Does repo mail wake sessions?**
-- The band only, no wake: nobody acts until someone looks.
-- Wake every live idle member (per `wakeKinds`): one request starts a turn in every idle session
-  in the repo.
-- Wake one member: the broker marks one live member per message (for example the
-  longest-connected) with `wake: true`. One turn, at the cost of a broker-side choice that may
-  pick a session busy with something else.
-- **Recommended: wake one member.**
-
-**Do pinned addresses drain?**
-- Never: pins are deliberate roles, often reopened under the same name by a launcher, and their
-  mail should wait for that role.
-- Like session addresses: a pinned role that is never reopened would otherwise strand mail, the
-  old dead-name problem.
-- **Recommended: never.** A pinned address with unread mail and no live socket is listed by
-  `peers`.
-
-**Rollout order.**
-- Broker increments 1 and 2 with the drain off, then the workstation's clients, mod and relay,
-  then the drain on, then the laptop and the containers. Each step can be rolled back alone.
-- Everything at once: one swap and one update round, but a fault cannot be pinned to one step.
-- **Recommended: in steps, in that order.**
+Still open: whether the `drained` notice wakes the returning session (D72).
