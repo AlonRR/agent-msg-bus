@@ -54,3 +54,13 @@ fn a_scratch_file_is_removed_too_and_a_missing_path_is_fine() {
     .unwrap();
     assert!(!p.exists(), "{} was left behind", p.display());
 }
+
+/// A tokio worker or blocking-pool thread outlives nothing useful: it ends when it has been idle for
+/// a while, which can be in the middle of the test that asked for the directory. So the helper
+/// refuses to record a path there, loudly, rather than remove it under a running test.
+#[test]
+fn a_scratch_path_asked_for_on_a_tokio_thread_is_refused() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+    let r = rt.block_on(async { tokio::task::spawn_blocking(|| common::scratch("amb-scratchcheck-tokio")).await });
+    assert!(r.is_err(), "scratch() on a tokio blocking thread should have panicked");
+}

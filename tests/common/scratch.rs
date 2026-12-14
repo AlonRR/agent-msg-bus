@@ -40,6 +40,14 @@ thread_local! {
 /// `<temp dir>/<name>`, removed (file or directory, with everything under it) when the calling
 /// thread ends. Does not create it and does not clear an earlier run's leftovers.
 pub fn scratch(name: &str) -> PathBuf {
+    // A tokio worker or blocking-pool thread ends when it has idled a while, which can be in the
+    // middle of the test: the path would be removed under it. Ask on the test's own thread.
+    let thread = std::thread::current();
+    assert!(
+        !thread.name().is_some_and(|n| n.starts_with("tokio-")),
+        "scratch({name}) on a tokio thread ({:?}): call it from the test body instead",
+        thread.name()
+    );
     let p = std::env::temp_dir().join(name);
     CLEANUP.with(|c| c.0.borrow_mut().push(p.clone()));
     p
