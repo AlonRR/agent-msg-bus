@@ -218,6 +218,17 @@ fn make_gh(spec: &Spec) -> (PathBuf, PathBuf) {
     (script, dir)
 }
 
+/// The binary under test and its hash, read once for the whole run.
+fn built() -> (&'static [u8], &'static str) {
+    static B: std::sync::OnceLock<(Vec<u8>, String)> = std::sync::OnceLock::new();
+    let (bytes, sha) = B.get_or_init(|| {
+        let bytes = std::fs::read(BIN).unwrap();
+        let sha = sha256_hex(&bytes);
+        (bytes, sha)
+    });
+    (bytes, sha)
+}
+
 #[derive(Clone)]
 struct Spec {
     tag: String,
@@ -225,7 +236,9 @@ struct Spec {
     draft: bool,
     /// What the release API answers; anything but 200 carries no body worth reading.
     api_status: u16,
-    asset: Vec<u8>,
+    /// Shared, never copied: a fake server's thread lives until the test process ends, and the debug
+    /// binary is over 100 MB, so a copy per server reached 4 GB on Linux.
+    asset: &'static [u8],
     /// The `.sha256` file's content.
     sha_file: String,
     api_delay: Duration,
@@ -237,8 +250,8 @@ struct Spec {
 
 impl Spec {
     fn good() -> Spec {
-        let asset = std::fs::read(BIN).unwrap();
-        let sha_file = format!("{}  {}\n", sha256_hex(&asset), asset_name());
+        let (asset, sha) = built();
+        let sha_file = format!("{sha}  {}\n", asset_name());
         Spec {
             tag: format!("v{VERSION}"),
             prerelease: false,
@@ -339,15 +352,15 @@ fn serve(spec: Spec) -> Fake {
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
                 hits.lock().unwrap().push(path.clone());
-                let (status, ctype, body): (u16, &str, Vec<u8>) =
+                let (status, ctype, body): (u16, &str, std::borrow::Cow<'static, [u8]>) =
                     if path == format!("/repos/{REPO}/git/ref/tags/{}", spec.tag) {
-                        (200, "application/json", tag_ref.to_string().into_bytes())
+                        (200, "application/json", tag_ref.to_string().into_bytes().into())
                     } else if path == format!("/repos/{REPO}/git/tags/{TAG_OBJECT}") {
-                        (200, "application/json", tag_object.to_string().into_bytes())
+                        (200, "application/json", tag_object.to_string().into_bytes().into())
                     } else if path == format!("/repos/{REPO}/releases/latest") {
                         std::thread::sleep(spec.api_delay);
                         if spec.api_status != 200 {
-                            (spec.api_status, "application/json", b"{\"message\":\"nope\"}".to_vec())
+                            (spec.api_status, "application/json", b"{\"message\":\"nope\"}"[..].into())
                         } else {
                             let json = serde_json::json!({
                                 "tag_name": spec.tag,
@@ -360,14 +373,14 @@ fn serve(spec: Spec) -> Fake {
                                      "browser_download_url": format!("{base}/dl/{}.sha256", asset_name())},
                                 ],
                             });
-                            (200, "application/json", json.to_string().into_bytes())
+                            (200, "application/json", json.to_string().into_bytes().into())
                         }
                     } else if path == format!("/dl/{}", asset_name()) {
-                        (200, "application/octet-stream", spec.asset.clone())
+                        (200, "application/octet-stream", spec.asset.into())
                     } else if path == format!("/dl/{}.sha256", asset_name()) {
-                        (200, "text/plain", spec.sha_file.clone().into_bytes())
+                        (200, "text/plain", spec.sha_file.clone().into_bytes().into())
                     } else {
-                        (404, "text/plain", b"not found".to_vec())
+                        (404, "text/plain", b"not found"[..].into())
                     };
                 let head = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
