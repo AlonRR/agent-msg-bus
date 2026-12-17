@@ -31,6 +31,24 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-17
+
+### Fixed
+
+- **The broker's release scripts are executable in git.** `check-release.sh`, `run-window.sh`,
+  `broker-roundtrip.sh`, `downgrade-check.sh` and their tests were committed without the executable
+  bit, so on Linux every call between them failed, and 0.5.2 fails its own tests in a clean checkout.
+  The automatic broker update therefore could not build it.
+
+### Changed
+
+- **The test suite leaves nothing in the temp directory**, also when a test fails. One full run used to
+  leave about 415 `amb-*` entries.
+- **The self-update tests share one copy of the binary** instead of one per fake server, which held
+  4.1 GB on Linux and was killed on a build host with 4 GB.
+
+Client, relay and broker behave exactly as in 0.5.2.
+
 ## [0.5.2] — 2026-12-13
 
 ### Verified self-update (D90 (a))
