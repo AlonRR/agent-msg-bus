@@ -1,9 +1,11 @@
 # Session mailboxes that drain into the repo mailbox: design
 
-Status: increments 1 to 3 are built (the broker's membership and drain, and the client's session
-addresses, unreleased), and 5 (the mod) is built on a branch; 4 and 6 are not. Decided: each session gets its own mailbox, and a session's
-unread mail moves to its repo's shared mailbox once the session has been gone for a grace period
-(D65 (e), 13 Dec 2026). The choices still open are listed at the end.
+Status, 17 Dec 2026: increments 1 to 5 are built and released in 0.5.0 (13 Dec 2026). Increment 6,
+turning the drain on at the broker, is not done. Decided: each session gets its own mailbox, and a
+session's unread mail moves to its repo's shared mailbox once the session has been gone for a grace
+period (D65 (e), 13 Dec 2026). No design choice is open: D66 to D72 are under *Decisions*. What is
+left is the rollout (D71 (a)): the workstation runs it; the drain, then the laptop and the containers
+are still to come, each with the owner's yes.
 
 Each claim about today's behaviour names where it comes from: **read** (from the code, cited as
 `file:function`), **measured**, or **inferred**.
