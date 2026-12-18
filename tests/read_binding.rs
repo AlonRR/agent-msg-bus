@@ -179,6 +179,26 @@ fn read_enforce_limits_the_named_machine_and_only_logs_the_others() {
     assert_eq!(read_lines(&b).len(), 2, "one refused, one let through: {:?}", read_lines(&b));
 }
 
+/// A held message is mail too, and `/timers` answers with its body.
+#[test]
+fn timers_follow_the_same_limit() {
+    for (flags, code) in [(&["--read-enforce", "machine-a"][..], 403), (&[][..], 200)] {
+        let b = with_mail(flags);
+        ok(post(&b, TOKEN_B, "/timer", serde_json::json!({
+            "from": "machine-b/inbox", "to": "machine-b/inbox", "kind": "timer", "subject": "later", "body": "held text", "in_secs": 3600
+        })));
+        let v = ok(get(&b, TOKEN_B, "/timers?addr=machine-b/inbox"));
+        assert!(v.to_string().contains("held text"), "its own timers: {v}");
+        assert!(read_lines(&b).is_empty(), "its own timers were logged: {:?}", read_lines(&b));
+
+        let (c, v) = get(&b, TOKEN_A, "/timers?addr=machine-b/inbox");
+        assert_eq!(c, code, "{flags:?}: {v}");
+        assert_eq!(v.to_string().contains("held text"), code == 200, "{flags:?}: {v}");
+        let l = read_lines(&b);
+        assert!(l.len() == 1 && l[0].contains("/timers"), "{flags:?}: {l:?}");
+    }
+}
+
 /// Reading a mailbox stamps it as active, which holds off its drain. A refused read must not.
 #[test]
 fn a_refused_read_does_not_touch_the_drain_clock() {

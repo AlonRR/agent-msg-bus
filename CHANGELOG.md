@@ -42,8 +42,8 @@ explicitly not part of it and can change in a patch.
   gains one nullable column, which an older build ignores.
 - **A limit on whose mail a token reads: `serve --read-binding warn|enforce` and
   `--read-enforce <machine>`.** Any valid token could read any mailbox, list every machine's
-  undeliverable mail and retire every machine's stale addresses. Enforced, `/messages` refuses
-  another machine's mailbox (403), and `/orphans` and `/prune` cover only the token's own machine.
+  undeliverable mail and retire every machine's stale addresses. Enforced, `/messages` and
+  `/timers` refuse another machine's address (403), and `/orphans` and `/prune` cover only the token's own machine.
   The default, `warn`, changes no answer and logs each such read; `--read-enforce` enforces for one
   machine's token alone. The broker's service needs a flag for any of it to be enforced
   (docs/operations.md).

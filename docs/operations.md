@@ -93,7 +93,7 @@ stale addresses).
 | Mode | What happens |
 |---|---|
 | `warn` (default) | Every read answers as before, and the reply says nothing. The broker logs a line `read binding, let through (warn) on /<route>` naming the machines. |
-| `enforce` | `read` of another machine's mailbox, or of a pattern in the machine part, is a `403`. `orphans` lists only mail to or from the token's machine, and `prune` retires only that machine's addresses; each leaves the rest out without saying so. |
+| `enforce` | `read` of another machine's mailbox, or of a pattern in the machine part, is a `403`, and so is `remind --list` for its address. `orphans` lists only mail to or from the token's machine, and `prune` retires only that machine's addresses; each leaves the rest out without saying so. |
 
 - **`--read-enforce <machine>`** enforces it for that machine's token whatever `--read-binding`
   says, and may be given more than once. Use it for a token that is less trusted than the rest, such
@@ -106,8 +106,8 @@ stale addresses).
 - **Before `--read-binding enforce`,** read the log for a while and look for the `read binding` lines:
   each is a read that would stop working. An administrator who runs `orphans` or `prune` for every
   machine needs to do it from each one.
-- **Not covered:** `/timers` answers any valid token with another machine's held messages, bodies
-  included. `/pending` and `/status` follow `--token-binding`.
+- **Not covered:** `/pending` and `/status` follow `--token-binding`, and `peers` is open to every
+  token.
 
 ### Draining a gone session's mail (`--drain-after`)
 

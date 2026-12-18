@@ -81,7 +81,7 @@ enum Cmd {
         /// sender; `enforce` refuses it with a 403. A token's machine is its key in the tokens file.
         #[arg(long, value_enum, default_value = "warn")]
         token_binding: Binding,
-        /// What to do when a token reads another machine's mail: `read` of its mailboxes, and the
+        /// What to do when a token reads another machine's mail: `read` and timers of its mailboxes, and the
         /// other machines' part of `orphans` and `prune`. `warn` answers as before and writes a line
         /// to the broker's log; `enforce` refuses the read (403) and leaves that part out.
         #[arg(long, value_enum, default_value = "warn")]

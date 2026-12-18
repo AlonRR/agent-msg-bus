@@ -819,16 +819,20 @@ async fn set_timer(
     }
 }
 
-/// Timers an address set, or that are held for it. A read that neither binding covers.
+/// Timers an address set, or that are held for it, bodies included: the read limit covers it.
 async fn timers(
     State(st): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if !st.auth.check(token_from(&headers, &q).as_deref()) {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
         return unauthorized();
     }
     let Some(addr) = q.get("addr") else { return bad_request("addr is required") };
+    if let Err(why) = bind_read(&st, bearer.as_deref(), "timers", addr) {
+        return forbidden(&why);
+    }
     match st.store.lock().unwrap().timers_for(addr) {
         Ok(t) => Json(serde_json::json!({"addr": addr, "timers": t})).into_response(),
         Err(e) => server_error(e),
