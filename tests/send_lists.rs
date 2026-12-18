@@ -192,3 +192,132 @@ fn a_token_reads_the_list_of_one_sender_of_its_own_machine_only() {
         assert_eq!(b.get(TOKEN_C, bad).0, 400, "{bad}");
     }
 }
+
+// ---- a limited sender may answer whoever wrote to it ---------------------------------------------
+
+/// A send from ENV to `to` that names `re` in reply_to; `key` is a repeat key, or "".
+fn answer(b: &Broker, to: &str, re: &str, subject: &str, key: &str) -> (u16, Value) {
+    let mut v = json!({"from": ENV, "to": to, "kind": "fyi", "subject": subject, "body": "b", "reply_to": re});
+    if !key.is_empty() {
+        v["key"] = key.into();
+    }
+    b.post(TOKEN_C, "/send", v)
+}
+
+fn id_of(sent: (u16, Value)) -> String {
+    assert_eq!(sent.0, 200, "{}", sent.1);
+    sent.1["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_limited_sender_may_answer_the_mailbox_that_wrote_to_it_and_nobody_else() {
+    let b = rig();
+    let m = id_of(b.send(TOKEN_B, B, ENV, "question"));
+    id_of(answer(&b, B, &m, "answer", ""));
+    assert_eq!(b.unread(TOKEN_B, B), ["answer"]);
+
+    let before = b.stored();
+    for (to, re, why) in [
+        (A, m.as_str(), "another mailbox than the one that wrote"),
+        ("machine-b/*", &m, "a pattern that covers it"),
+        ("group/home", &m, "a group"),
+        (B, "", "no reply_to"),
+        (B, "20990101T000000000-000000001", "a message that does not exist"),
+    ] {
+        assert_eq!(answer(&b, to, re, "s", "").0, 403, "{why}");
+    }
+    // A message from B that went to someone else gives ENV nothing, and the reason does not say it exists.
+    let elsewhere = id_of(b.send(TOKEN_B, B, A, "for a"));
+    let (c, told) = answer(&b, B, &elsewhere, "s", "");
+    let (_, unknown) = answer(&b, B, "20990101T000000000-000000001", "s", "");
+    assert_eq!((c, &told), (403, &unknown));
+    // Another sender of the same machine did not receive it either.
+    let (c, _) = b.post(TOKEN_C, "/send", json!({"from": "machine-c/env-2", "to": B, "subject": "s", "body": "b", "reply_to": m}));
+    assert_eq!(c, 403);
+    // Only /send: a replacement and a timer have no reply right.
+    let mine = answer(&b, B, &m, "second", "");
+    let (c, _) = b.post(TOKEN_C, "/replace", json!({"from": ENV, "to": B, "kind": "fyi", "subject": "r", "reply_to": m, "replaces": id_of(mine)}));
+    assert_eq!(c, 403);
+    let (c, _) = b.post(TOKEN_C, "/timer", json!({"from": ENV, "to": B, "kind": "fyi", "subject": "t", "reply_to": m, "in_secs": 3600}));
+    assert_eq!(c, 403);
+    assert_eq!(b.stored(), before + 2, "the message to A and the second answer, nothing refused");
+}
+
+#[test]
+fn a_broadcast_that_reached_it_may_be_answered_and_a_withdrawn_or_broker_message_may_not() {
+    let b = rig();
+    add(&b, "group/home", ENV);
+    let by_group = id_of(b.send(TOKEN_B, B, "group/home", "to the group"));
+    let by_pattern = id_of(b.send(TOKEN_A, A, "machine-c/*", "to all"));
+    id_of(answer(&b, B, &by_group, "s", ""));
+    id_of(answer(&b, A, &by_pattern, "s", ""));
+
+    let taken_back = id_of(b.send(TOKEN_B, B, ENV, "oops"));
+    assert_eq!(b.post(TOKEN_B, "/withdraw", json!({"id": taken_back, "from": B})).0, 200);
+    assert_eq!(answer(&b, B, &taken_back, "s", "").0, 403);
+
+    // The broker's own mail is no address to answer.
+    b.post(TOKEN_C, "/list/request", json!({"addr": ENV, "list": LIST, "action": "add", "entry": B, "reason": "r"}));
+    assert!(b.host(&["refuse", "1"]).0);
+    let verdict = (0..100)
+        .find_map(|_| {
+            let (_, v) = b.get(TOKEN_C, &format!("/messages?addr={ENV}&limit=100"));
+            let found = v["messages"].as_array().unwrap().iter().find(|m| m["from"] == "broker/request").cloned();
+            if found.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(50)); // the broker answers on its one-second tick
+            }
+            found
+        })
+        .expect("the answer to the request");
+    assert_eq!(answer(&b, "broker/request", verdict["id"].as_str().unwrap(), "s", "").0, 403);
+}
+
+#[test]
+fn five_answers_a_message_and_a_repeat_with_its_key_is_not_a_new_one() {
+    let b = rig();
+    let m = id_of(b.send(TOKEN_B, B, ENV, "question"));
+    let mut last = String::new();
+    for n in 1..=5 {
+        last = id_of(answer(&b, B, &m, &format!("a{n}"), &format!("k{n}")));
+    }
+    let (c, v) = answer(&b, B, &m, "a6", "k6");
+    assert!(c == 403 && v["error"].as_str().unwrap().contains('5'), "{c} {v}");
+    let (c, v) = answer(&b, B, &m, "a5", "k5");
+    assert_eq!((c, v["id"].as_str(), v["repeat"].as_bool()), (200, Some(last.as_str()), Some(true)), "{v}");
+    // Taking an answer back does not give it back to the count.
+    assert_eq!(b.post(TOKEN_C, "/withdraw", json!({"id": last, "from": ENV})).0, 200);
+    assert_eq!(answer(&b, B, &m, "a6", "").0, 403);
+    // Another message from B has its own five, and a listed recipient needs no message at all.
+    let again = id_of(b.send(TOKEN_B, B, ENV, "another"));
+    id_of(answer(&b, B, &again, "s", ""));
+    add(&b, LIST, B);
+    id_of(answer(&b, B, &m, "a6", ""));
+}
+
+#[test]
+fn answers_sent_at_the_same_moment_are_five_at_most() {
+    let b = rig();
+    let m = id_of(b.send(TOKEN_B, B, ENV, "question"));
+    let ok = std::thread::scope(|s| {
+        let all: Vec<_> = (0..20).map(|n| { let (b, m) = (&b, &m); s.spawn(move || answer(b, B, m, &format!("a{n}"), "").0) }).collect();
+        all.into_iter().filter_map(|h| h.join().ok()).filter(|c| *c == 200).count()
+    });
+    assert_eq!(ok, 5);
+    assert_eq!(b.unread(TOKEN_B, B).len(), 5);
+}
+
+#[test]
+fn a_message_may_be_answered_for_seven_days() {
+    let b = rig();
+    let m = id_of(b.send(TOKEN_B, B, ENV, "question"));
+    let age = |d: time::Duration| {
+        let ts = agent_msg_bus::store::ts_of(time::OffsetDateTime::now_utc() - d);
+        let db = rusqlite::Connection::open(b.db()).unwrap();
+        assert_eq!(db.execute("UPDATE messages SET ts = ?1 WHERE id = ?2", rusqlite::params![ts, m]).unwrap(), 1);
+    };
+    age(time::Duration::days(7) - time::Duration::minutes(5));
+    id_of(answer(&b, B, &m, "in time", ""));
+    age(time::Duration::days(7) + time::Duration::minutes(5));
+    let (c, v) = answer(&b, B, &m, "late", "");
+    assert!(c == 403 && v["error"].as_str().unwrap().contains("7 days"), "{c} {v}");
+}

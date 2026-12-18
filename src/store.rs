@@ -449,6 +449,9 @@ pub enum RequestOutcome {
 /// The most requests one asker may have waiting, and one machine's token.
 pub const REQUESTS_PER_ASKER: i64 = 5;
 pub const REQUESTS_PER_MACHINE: i64 = 15;
+/// How long, and how often, a limited sender may answer one message from a mailbox not on its list.
+pub const REPLY_DAYS: i64 = 7;
+pub const REPLIES_PER_MESSAGE: i64 = 5;
 /// The longest reason kept, in characters.
 pub const REASON_MAX: usize = 300;
 
@@ -2485,6 +2488,58 @@ impl Store {
         } else {
             format!("{from}'s sends are limited, and `{to}` is not on its list of recipients; ask for it with `group request`")
         }))
+    }
+
+    /// May the limited sender `from` send to `to`, which is not on its list, as an answer to the message
+    /// `reply_to`? Only to the exact mailbox that wrote that message, only if it reached `from` and was
+    /// not withdrawn, for `REPLY_DAYS` days, and `REPLIES_PER_MESSAGE` times. `key`: the send's repeat
+    /// key, whose own stored message is not counted, so a repeat of the last answer is still answered.
+    ///
+    /// The caller holds the store from here until the answer is stored, or two sends at once could both
+    /// be the fifth. Every reason a stranger's message could cause reads the same: a limited sender must
+    /// not learn which ids exist in mailboxes it cannot read.
+    pub fn reply_allowed(
+        &self,
+        from: &str,
+        to: &str,
+        reply_to: &str,
+        key: Option<&str>,
+        now: time::OffsetDateTime,
+    ) -> Result<std::result::Result<(), String>> {
+        let names = self.names_for(from)?;
+        let found = self.by_id(reply_to)?.filter(|m| {
+            m.from == to
+                && m.from != from
+                && !m.from.starts_with("broker/")
+                && m.withdrawn_at.is_none()
+                && names.iter().any(|n| reaches(m, n))
+        });
+        let Some(m) = found else {
+            return Ok(Err(format!(
+                "{from}'s sends are limited: `{to}` is not on its list of recipients, and reply_to names no message from it that {from} may answer"
+            )));
+        };
+        if m.ts < ts_of(now - time::Duration::days(REPLY_DAYS)) {
+            return Ok(Err(format!(
+                "{from}'s sends are limited: `{to}` is not on its list of recipients, and the message it answers is more than {REPLY_DAYS} days old; ask for it with `group request`"
+            )));
+        }
+        // A drained copy and its original are one message to answer.
+        let root = m.original_id.as_deref().unwrap_or(&m.id);
+        let sent: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages
+              WHERE sender = ?1 AND recipient = ?2 AND (?4 IS NULL OR send_key IS NOT ?4)
+                AND original_id IS NULL
+                AND reply_to IN (SELECT id FROM messages WHERE id = ?3 OR original_id = ?3)",
+            params![from, to, root, key],
+            |r| r.get(0),
+        )?;
+        if sent >= REPLIES_PER_MESSAGE {
+            return Ok(Err(format!(
+                "{from}'s sends are limited: `{to}` is not on its list of recipients, and {from} has answered that message {REPLIES_PER_MESSAGE} times already; ask for it with `group request`"
+            )));
+        }
+        Ok(Ok(()))
     }
 
     /// Every recipient on a send list of a sender on `machine`.

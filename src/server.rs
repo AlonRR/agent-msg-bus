@@ -418,13 +418,29 @@ fn reserved_name(addr: &str) -> Option<Response> {
 /// A send from `from`, to `to`, held to the list of its sender when the limit applies (`serve
 /// --limit-sends`): by the token's machine or by the sender's. `Some`: refuse it with this, before
 /// anything is stored. The one check every route that can carry a message makes.
-fn send_limit_refusal(st: &AppState, bearer: Option<&str>, route: &str, from: &str, to: &str) -> Option<Response> {
+///
+/// `answering`: the send's reply_to and repeat key, from `/send` alone, which may also answer a mailbox
+/// that wrote to it (`Store::reply_allowed`). `store` is the caller's guard, so what is counted here
+/// still holds when the message is stored.
+fn send_limit_refusal(
+    st: &AppState,
+    store: &Store,
+    bearer: Option<&str>,
+    route: &str,
+    (from, to): (&str, &str),
+    answering: Option<(&str, Option<&str>)>,
+) -> Option<Response> {
     if !st.auth.send_limit_applies(bearer, from) {
         return None;
     }
     // A limited token acts only for its own machine's addresses (`bind` enforces it for such a token
     // already); this is the same rule for a sender whose machine is limited and whose token is not.
-    let verdict = st.store.lock().unwrap().send_allowed(from, to);
+    let verdict = match (store.send_allowed(from, to), answering) {
+        (Ok(Err(_)), Some((re, key))) if !re.is_empty() && !to.contains('*') => {
+            store.reply_allowed(from, to, re, key, time::OffsetDateTime::now_utc())
+        }
+        (listed, _) => listed,
+    };
     match verdict {
         Ok(Ok(())) => None,
         Ok(Err(why)) => {
@@ -537,18 +553,6 @@ async fn send(
         Ok(by) => by,
         Err(refused) => return refused.into_response(),
     };
-    if let Some(refused) = send_limit_refusal(&st, bearer.as_deref(), "send", &b.from, &b.to) {
-        return refused;
-    }
-    // A keyed send looks its key up first (a repeat is answered whatever the group is now), so the
-    // group is checked there; any other send is refused here.
-    if b.key.is_none() {
-        match st.store.lock().unwrap().group_refusal(&b.to) {
-            Ok(Some(why)) => return bad_request(&why),
-            Ok(None) => {}
-            Err(e) => return server_error(e),
-        }
-    }
     let nm = NewMessage {
         from: b.from,
         to: b.to,
@@ -565,6 +569,19 @@ async fn send(
     // that no longer exists anywhere if the write then failed.
     let stored = {
         let store = st.store.lock().unwrap();
+        let answering = Some((nm.reply_to.as_str(), b.key.as_deref()));
+        if let Some(refused) = send_limit_refusal(&st, &store, bearer.as_deref(), "send", (&nm.from, &nm.to), answering) {
+            return refused;
+        }
+        // A keyed send looks its key up first (a repeat is answered whatever the group is now), so the
+        // group is checked there; any other send is refused here.
+        if b.key.is_none() {
+            match store.group_refusal(&nm.to) {
+                Ok(Some(why)) => return bad_request(&why),
+                Ok(None) => {}
+                Err(e) => return server_error(e),
+            }
+        }
         let sent = match b.key.as_deref() {
             None => store.send_signed(&nm, b.receipt, signed_by.as_deref()),
             Some(key) => match store.send_keyed(&nm, b.receipt, signed_by.as_deref(), key) {
@@ -938,7 +955,8 @@ async fn set_timer(
              is never delivered its own mail, and a reminder is the one exception"
         ));
     }
-    if let Some(refused) = send_limit_refusal(&st, bearer.as_deref(), "timer", &b.from, &b.to) {
+    let limited = send_limit_refusal(&st, &st.store.lock().unwrap(), bearer.as_deref(), "timer", (&b.from, &b.to), None);
+    if let Some(refused) = limited {
         return refused;
     }
     let nm = NewMessage { from: b.from, to: b.to, kind, subject: b.subject, body: b.body, reply_to: b.reply_to };
@@ -1226,7 +1244,8 @@ async fn replace(
         Ok(by) => by,
         Err(refused) => return refused.into_response(),
     };
-    if let Some(refused) = send_limit_refusal(&st, bearer.as_deref(), "replace", &m.from, &m.to) {
+    let limited = send_limit_refusal(&st, &st.store.lock().unwrap(), bearer.as_deref(), "replace", (&m.from, &m.to), None);
+    if let Some(refused) = limited {
         return refused;
     }
     let nm = NewMessage { from: m.from, to: m.to, kind: m.kind, subject: m.subject, body: m.body, reply_to: m.reply_to };

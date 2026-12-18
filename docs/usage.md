@@ -643,6 +643,8 @@ A broker may limit a machine's token (`serve --limit-sends`): its senders may se
 recipients on their own list (`send/<sender address>`), an exact address or a group, never a pattern.
 A refused send is a 403 and nothing is stored, on `send`, `--replaces` and `--at/--in` alike. A
 sender with no list reaches nobody, under any name; it must send as the exact name that has a list.
+One exception: it may answer a mailbox that wrote to it, with `send --reply-to <id>`, at most 5 times
+per message and for 7 days.
 `peers` shows such a token its own machine's addresses and the recipients on its lists only, and it
 reads only its own machine's mail. Ask for a recipient with `group request add`.
 

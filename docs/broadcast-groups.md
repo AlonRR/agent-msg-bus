@@ -72,6 +72,10 @@ approval is the same command as for groups.
 - An entry is an exact address or a group. A wildcard recipient from a limited sender is refused.
 - Outside the list: 403, nothing stored. It holds on every route that can carry a message: `/send`, `/replace` and `/timer`. A
   timer is checked again when it comes due, so one set before an entry was removed is not delivered.
+- **It may answer whoever wrote to it** (owner's decision, 18 Dec 2026, in the cloud relay's repo). A `/send` to an exact mailbox
+  outside the list is allowed when `reply_to` names a message from that mailbox that reached the sender, directly, by a
+  wildcard or by a group. Not when it was withdrawn or is more than 7 days old, and at most 5 answers per message, counting
+  withdrawn ones. A repeat with the same key is not a new answer. `/replace` and `/timer` have no such right.
 - `/peers` with a limited token shows only its own machine's addresses and the recipients on its lists.
 - `GET /list?addr=<sender>` answers one sender's list, for a token of that sender's machine only:
   `{"addr": ..., "limited": true, "entries": [...]}`. `limited` is false where the machine is not limited.
