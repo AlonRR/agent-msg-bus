@@ -143,7 +143,7 @@ AMB-RESULT status=<s> exit=<n> from=<v> to=<v> rehearsal=<off|passed|failed> ass
 |---|---|---|---|
 | `swapped` | 0 | the new build serves and every assertion and the smoke command passed | yes, as intended |
 | `refused` | 1 | a check before the stop failed (hash, runs here, names taken, window, unreadable command line) | no |
-| `aborted` | 1 | stopped, then the rehearsal failed or the copy failed; the old build was started again | stopped for seconds |
+| `aborted` | 1 | stopped, then the rehearsal failed or the copy failed; the old build was started again and answers | stopped for seconds |
 | `rolled-back` | 1 | the swap happened, a check failed, the old build is back and passes `/health` and the smoke command | restarted twice |
 | `needs-person` | 2 | the old build did not come back healthy, or it answers `/health` but the smoke command fails on it; `postswap` names the kept copy | yes; a person decides |
 

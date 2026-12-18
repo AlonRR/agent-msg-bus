@@ -21,8 +21,8 @@
 # The database is NOT restored automatically, because the new build may already have written to it.
 # If the old build does not come back either, the script prints the command that restores the copy.
 #
-# Exit status: 0 swapped and healthy; 1 refused, or rolled back with the old build healthy again;
-# 2 rolled back but /health does not answer, so a person has to look.
+# Exit status: 0 swapped and healthy; 1 refused, or aborted or rolled back with the old build healthy
+# again; 2 aborted or rolled back but /health does not answer, so a person has to look.
 #
 # The last line printed is always one machine-readable result, for a wrapper to read:
 #   AMB-RESULT status=<swapped|refused|aborted|rolled-back|needs-person> exit=<0|1|2> from=<v> to=<v>
@@ -102,12 +102,17 @@ refuse() {
   finish refused 1 "$1"
 }
 
-# After the stop but before the swap: the old binary is still in place, so start it again.
+# After the stop but before the swap: the old binary is still in place, so start it again, and wait
+# until it answers: "aborted" tells the caller that the old broker serves.
 abort_and_restart() {
   rm -f "$BIN.new"
   say "ABORTED: $1" "Starting the old build again; the binary was not swapped."
   "$SYSTEMCTL" start "$UNIT"
-  finish aborted 1 "$1"
+  LAST_SEEN="no answer"
+  if wait_health "$OLDV"; then finish aborted 1 "$1"; fi
+  say "NEEDS A PERSON: the old build was started again, but /health on $HEALTH does not answer (last seen: $LAST_SEEN)." \
+    "Nothing was swapped and the database was not touched. Its log: journalctl -u $UNIT -n 50"
+  finish needs-person 2 "$1; and the old build does not answer /health"
 }
 
 # The version /health reports, printed; fails if nothing healthy answers. HTTP/1.0, so the server

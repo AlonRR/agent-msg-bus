@@ -94,7 +94,8 @@ EOF
 }
 
 # make_build <path> <version it reports> [cannot-run | serves:<version>]
-# `touch $T/broken-<version>` makes that build's `serve` exit at once, from then on.
+# `touch $T/broken-<version>` makes that build's `serve` exit at once, from then on, and
+# `touch $T/slow-<version>` makes it take a second to answer.
 make_build() {
   local path=$1 v=$2 how=${3:-ok} served=$2
   case $how in serves:*) served=${how#serves:} ;; esac
@@ -122,6 +123,7 @@ case "\$1" in
     fi
     [ -e "$T/writes-$v" ] && echo "mail accepted by $v" >> "$T/data/bus.db"
     [ -e "$T/broken-$v" ] && exit 1
+    [ -e "$T/slow-$v" ] && sleep 1
     exec "$PY" "$T/fake_broker.py" "$served" "$PORT" ;;
 esac
 EOF
@@ -386,6 +388,31 @@ swap "$T/incoming/agent-msg-bus"
 check "exit 1 ($OUT)" is "$RC" 1
 check "0.0.1 is still installed and serves" is "$(version_of "$AMB_BIN")$(served_version)" 0.0.10.0.1
 check "the rehearsal stopped at the failing phase" is "$(phases)" "rehearsal-new "
+unset_extras
+done_host
+
+echo "an abort waits for the old broker to answer again, however slowly it starts"
+host_on_001
+export AMB_REHEARSE=1
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/rehearsal-broken-0.0.2" "$T/slow-0.0.1"
+swap "$T/incoming/agent-msg-bus"
+check "exit 1 ($OUT)" is "$RC" 1
+check "0.0.1 answers when the script has ended" is "$(served_version)" 0.0.1
+check "result is aborted" has "$(last_line "$OUT")" 'status=aborted exit=1'
+unset_extras
+done_host
+
+echo "an abort after which the old broker does not answer asks for a person"
+host_on_001
+export AMB_REHEARSE=1
+make_build "$T/incoming/agent-msg-bus" 0.0.2
+touch "$T/rehearsal-broken-0.0.2" "$T/broken-0.0.1"
+swap "$T/incoming/agent-msg-bus"
+check "exit 2 ($OUT)" is "$RC" 2
+check "says NEEDS A PERSON" has "$OUT" "NEEDS A PERSON"
+check "the result line says so" has "$(last_line "$OUT")" 'status=needs-person exit=2'
+check "0.0.1 is still the installed binary" is "$(version_of "$AMB_BIN")" 0.0.1
 unset_extras
 done_host
 

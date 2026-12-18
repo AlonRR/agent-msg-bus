@@ -62,6 +62,12 @@ explicitly not part of it and can change in a patch.
   machine's token alone. The broker's service needs a flag for any of it to be enforced
   (docs/operations.md).
 
+### Fixed
+
+- **An aborted broker update now waits for the old broker to answer** (`scripts/swap-broker.sh`). It
+  restarted the old build and reported `aborted` without looking, so a broker that did not come back was
+  reported as serving; that is now `needs-person`, exit 2.
+
 ## [0.5.3] — 2026-12-17
 
 ### Fixed
