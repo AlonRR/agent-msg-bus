@@ -113,7 +113,8 @@ stale addresses).
 
 Design and reasons: docs/broadcast-groups.md. The lists live in the broker's database and are read at
 every send, so the commands below, run on the broker's host on its database file, take effect on a
-running broker at once. Add `--db <file>` if the service does not use the default `agent-msg-bus.db`.
+running broker at once. Add `--db <file>` if the service does not use the default `agent-msg-bus.db`;
+a file that is not there is refused.
 
 ```bash
 agent-msg-bus group add group/home machine-a/repo          # a member: repo address or machine-a/*

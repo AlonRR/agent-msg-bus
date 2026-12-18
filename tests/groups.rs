@@ -358,3 +358,24 @@ fn requests_need_a_broker_with_a_token_and_an_unknown_requests_to_ends_the_start
     let why = refuses_to_start(&d, &["--requests-to", "machine-a/*"], true);
     assert!(why.contains("--requests-to"), "{why}");
 }
+
+/// A mistyped or forgotten --db would otherwise make a new, empty database, say "added", and leave
+/// the broker's own lists as they were.
+#[test]
+fn host_commands_refuse_a_database_file_that_is_not_there_and_make_none() {
+    let dir = dir();
+    let db = dir.join("not-the-brokers.db");
+    for args in [
+        &["add", "group/home", "machine-a/repo"][..],
+        &["remove", "group/home", "machine-a/repo"],
+        &["list"],
+        &["requests"],
+        &["approve", "1", "--expect", "group/home add machine-a/repo"],
+        &["refuse", "1"],
+    ] {
+        let (ok, out, err) = host_in(&db, args);
+        assert!(!ok, "{args:?} succeeded on a missing file: {out}");
+        assert!(err.contains("no database") && err.contains("--db"), "{args:?}: {err}");
+        assert!(!db.exists(), "{args:?} made a database");
+    }
+}

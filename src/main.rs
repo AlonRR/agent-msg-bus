@@ -767,9 +767,16 @@ fn resolve_conn(cli: &Cli) -> (String, String, String) {
 /// `group add|remove|list|requests|approve|refuse`: the database file is opened, no broker is
 /// contacted. A broker running on the file sees the change on its next request.
 fn group_host(cmd: &GroupCmd) -> ! {
-    let open = |db: &str| match agent_msg_bus::store::Store::open(db) {
-        Ok(s) => s,
-        Err(e) => fail(&format!("cannot open database {db}: {e}")),
+    // `Store::open` makes a missing file, which is right for `serve` and wrong here: the change would
+    // go into a new, empty database no broker reads, and be reported as made.
+    let open = |db: &str| {
+        if !std::path::Path::new(db).is_file() {
+            fail(&format!("there is no database {db}: give the running broker's own file with --db"));
+        }
+        match agent_msg_bus::store::Store::open(db) {
+            Ok(s) => s,
+            Err(e) => fail(&format!("cannot open database {db}: {e}")),
+        }
     };
     let sql = |e: rusqlite::Error| -> ! { fail(&e.to_string()) };
     match cmd {
