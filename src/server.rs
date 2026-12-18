@@ -124,6 +124,7 @@ pub fn app(state: AppState) -> Router {
         .route("/timer", post(set_timer))
         .route("/timers", get(timers))
         .route("/timer/cancel", post(cancel_timer))
+        .route("/list/request", post(list_request))
         .with_state(state)
 }
 
@@ -163,7 +164,7 @@ fn bind(
         return Ok(None);
     }
     let why = why.join("; ");
-    match st.auth.binding() {
+    match st.auth.binding_for(bearer) {
         Binding::Warn => {
             eprintln!("agent-msg-bus: token binding, let through (warn) on /{route}: {why}");
             Ok(Some(why))
@@ -282,6 +283,9 @@ async fn register(
     if !st.auth.check(bearer.as_deref()) {
         return unauthorized();
     }
+    if let Some(refused) = reserved_name(&b.addr) {
+        return refused;
+    }
     let warning = match bind(&st, bearer.as_deref(), "register", &[&b.addr]) {
         Ok(w) => w,
         Err(why) => return forbidden(&why),
@@ -370,8 +374,15 @@ fn default_kind() -> String {
 /// the token binding, so the reason named is the real one in every binding mode: warn mode lets a
 /// mismatched sender through, and this must not be let through.
 fn forged_receipt(from: &str, kind: &str) -> Option<Response> {
-    if from == crate::store::RECEIPT_FROM || from == crate::store::DRAIN_FROM {
-        let what = if from == crate::store::DRAIN_FROM { "drained notices" } else { "delivery receipts" };
+    if let Some(refused) = reserved_name(from) {
+        return Some(refused);
+    }
+    if from == crate::store::RECEIPT_FROM || from == crate::store::DRAIN_FROM || from == crate::store::REQUEST_FROM {
+        let what = match from {
+            crate::store::DRAIN_FROM => "drained notices",
+            crate::store::REQUEST_FROM => "list request notices and answers",
+            _ => "delivery receipts",
+        };
         return Some(forbidden(&format!(
             "{from} is the broker's own address: {what} come only from the broker, and \
              nothing can send as it"
@@ -389,6 +400,38 @@ fn forged_receipt(from: &str, kind: &str) -> Option<Response> {
         ));
     }
     None
+}
+
+/// A refusal for an address on the machine `group`, which is where broadcast groups live and never a
+/// mailbox: nothing registers, subscribes, migrates or sends as it. Answered before the token binding,
+/// so it holds in every binding mode.
+fn reserved_name(addr: &str) -> Option<Response> {
+    crate::store::is_group_machine(addr).then(|| {
+        forbidden(&format!(
+            "`{addr}` is on the machine `group`, which is reserved for broadcast groups: it is a list \
+             of members, never a mailbox, so nothing can register, subscribe or send as it"
+        ))
+    })
+}
+
+/// A send from `from`, to `to`, held to the list of its sender when the limit applies (`serve
+/// --limit-sends`): by the token's machine or by the sender's. `Some`: refuse it with this, before
+/// anything is stored. The one check every route that can carry a message makes.
+fn send_limit_refusal(st: &AppState, bearer: Option<&str>, route: &str, from: &str, to: &str) -> Option<Response> {
+    if !st.auth.send_limit_applies(bearer, from) {
+        return None;
+    }
+    // A limited token acts only for its own machine's addresses (`bind` enforces it for such a token
+    // already); this is the same rule for a sender whose machine is limited and whose token is not.
+    let verdict = st.store.lock().unwrap().send_allowed(from, to);
+    match verdict {
+        Ok(Ok(())) => None,
+        Ok(Err(why)) => {
+            eprintln!("agent-msg-bus: send limit, refused on /{route}: {why}");
+            Some(forbidden(&why))
+        }
+        Err(e) => Some(server_error(e)),
+    }
 }
 
 // ---- signed senders ---------------------------------------------------------
@@ -493,6 +536,18 @@ async fn send(
         Ok(by) => by,
         Err(refused) => return refused.into_response(),
     };
+    if let Some(refused) = send_limit_refusal(&st, bearer.as_deref(), "send", &b.from, &b.to) {
+        return refused;
+    }
+    // A keyed send looks its key up first (a repeat is answered whatever the group is now), so the
+    // group is checked there; any other send is refused here.
+    if b.key.is_none() {
+        match st.store.lock().unwrap().group_refusal(&b.to) {
+            Ok(Some(why)) => return bad_request(&why),
+            Ok(None) => {}
+            Err(e) => return server_error(e),
+        }
+    }
     let nm = NewMessage {
         from: b.from,
         to: b.to,
@@ -514,9 +569,15 @@ async fn send(
             Some(key) => match store.send_keyed(&nm, b.receipt, signed_by.as_deref(), key) {
                 Ok(KeyedSend::Stored(id)) => Ok(id),
                 Ok(KeyedSend::Repeat(id)) => {
-                    let known = store.recipient_is_known(&nm.to).unwrap_or(true);
-                    return reply(repeat_report(&nm, &id, b.receipt, known), warning);
+                    let first = store.by_id(&id).ok().flatten();
+                    let known = match &first {
+                        Some(m) => store.message_is_known(m).unwrap_or(true),
+                        None => true,
+                    };
+                    let group = first.as_ref().is_some_and(|m| m.group_members.is_some());
+                    return reply(repeat_report(&nm, &id, b.receipt, known, group), warning);
                 }
+                Ok(KeyedSend::Refused(why)) => return bad_request(&why),
                 Ok(KeyedSend::Conflict(id)) => {
                     return (
                         StatusCode::CONFLICT,
@@ -555,7 +616,7 @@ async fn send(
 /// The answer to a repeated send: the shape `delivery_report` gives, about the message already
 /// stored, with nothing pushed. `receipt` is true when the first send asked for one, which the
 /// repeat had to match.
-fn repeat_report(m: &NewMessage, id: &str, receipt: bool, known: bool) -> serde_json::Value {
+fn repeat_report(m: &NewMessage, id: &str, receipt: bool, known: bool, group: bool) -> serde_json::Value {
     let mut v = serde_json::json!({
         "id": id,
         "pushed_to": 0,
@@ -567,6 +628,9 @@ fn repeat_report(m: &NewMessage, id: &str, receipt: bool, known: bool) -> serde_
     });
     if receipt {
         v["receipt"] = true.into();
+    }
+    if group {
+        v["group"] = true.into();
     }
     v
 }
@@ -583,18 +647,24 @@ fn delivery_report(st: &AppState, stored: &Message) -> serde_json::Value {
     // to test delivery - and got the exact signature of a dead subscription three times while every
     // other indicator said healthy. Reporting *why* nothing was pushed costs one field and removes a
     // false alarm that reads as the precise failure this whole system exists to eliminate.
-    let self_addressed = crate::store::addr_matches(&stored.to, &stored.from);
+    let self_addressed = crate::store::reaches(stored, &stored.from);
     // "Queued, will be delivered on connect" is reassuring and WRONG when the recipient does not
     // exist: nothing will ever connect as that address, and the message is then stored, invisible to
     // every listing, and unreachable by forget or prune. A mistyped recipient must not be told the
     // same thing as a patient one.
-    let known = st.store.lock().unwrap().recipient_is_known(&stored.to).unwrap_or(true);
+    let known = st.store.lock().unwrap().message_is_known(stored).unwrap_or(true);
     let reason = if pushed > 0 {
         None
     } else if self_addressed && !stored.is_reminder() {
         Some("a sender is never sent its own message; this is not a delivery failure".to_string())
     } else if known {
         Some("queued for a known address that is not currently subscribed; it will be delivered on connect".to_string())
+    } else if stored.group_members.is_some() {
+        Some(format!(
+            "WARNING: no member of '{}' has a registration. The message is stored but nothing will \
+             collect it. `agent-msg-bus orphans` lists mail in this state.",
+            stored.to
+        ))
     } else {
         Some(format!(
             "WARNING: no registration answers to '{}'. The message is stored but nothing will ever \
@@ -603,13 +673,19 @@ fn delivery_report(st: &AppState, stored: &Message) -> serde_json::Value {
         ))
     };
 
-    serde_json::json!({
+    let mut report = serde_json::json!({
         "id": stored.id,
         "pushed_to": pushed,
         "self_addressed": self_addressed,
         "recipient_known": known,
         "note": reason,
-    })
+    });
+    if stored.group_members.is_some() {
+        // Said back: a broker that predates groups stores mail to `group/<name>` for nobody and
+        // says nothing, which this is how a client tells.
+        report["group"] = serde_json::Value::Bool(true);
+    }
+    report
 }
 
 /// Push a stored message to the live sockets it reaches, and tell the waking-mail feeds. Shared by
@@ -629,7 +705,7 @@ fn deliver(st: &AppState, stored: &Message) -> usize {
         let reaches = |mailbox: &str| {
             store
                 .names_for(mailbox)
-                .map(|names| names.iter().any(|n| crate::store::addr_matches(&stored.to, n)))
+                .map(|names| names.iter().any(|n| crate::store::reaches(stored, n)))
                 .unwrap_or(false)
         };
         live.into_iter()
@@ -645,7 +721,7 @@ fn deliver(st: &AppState, stored: &Message) -> usize {
     // The waking-mail feeds: every registered mailbox the message reached, live or not, since a
     // launcher wants exactly the ones with nobody there. Worked out only while a feed is held.
     if st.hub.has_feeds() {
-        let reached = st.store.lock().unwrap().reached_by(&stored.to).unwrap_or_default();
+        let reached = st.store.lock().unwrap().reached_by_message(stored).unwrap_or_default();
         st.hub.notify_feeds(stored, &reached);
     }
     pushed
@@ -663,6 +739,7 @@ pub fn start_timers(st: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             fire_timers(&st, time::OffsetDateTime::now_utc());
+            send_answers(&st);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
@@ -670,17 +747,77 @@ pub fn start_timers(st: AppState) -> tokio::task::JoinHandle<()> {
 
 /// Fires every timer due at `now` and delivers it as `/send` would. Returns how many fired.
 pub fn fire_timers(st: &AppState, now: time::OffsetDateTime) -> usize {
-    let fired = match st.store.lock().unwrap().fire_due(now) {
+    // The limit is asked again now: a timer set before an entry was removed is not delivered, and
+    // neither is one for a group that has no members left. Dropped, not held, and said in the log.
+    let allow = |store: &Store, t: &crate::store::Timer| -> Result<(), String> {
+        if !st.auth.send_limit_applies(None, &t.from) {
+            return Ok(());
+        }
+        match store.send_allowed(&t.from, &t.to) {
+            Ok(v) => v,
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    let (fired, dropped) = match st.store.lock().unwrap().fire_due_checked(now, &allow) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("agent-msg-bus: timers: {e}");
             return 0;
         }
     };
+    for (t, why) in &dropped {
+        eprintln!("agent-msg-bus: timer {} from {} to {} came due and was dropped: {why}", t.id, t.from, t.to);
+    }
     for m in &fired {
         deliver(st, m);
     }
     fired.len()
+}
+
+/// Sends the answer of every list request the owner has decided at the host and whose asker has not
+/// been told: one message from `broker/request` to the asker, stored and pushed here, by the broker,
+/// which is the only writer of messages. The host commands only mark the request. Returns how many.
+pub fn send_answers(st: &AppState) -> usize {
+    let pending = match st.store.lock().unwrap().unanswered_requests() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("agent-msg-bus: list requests: {e}");
+            return 0;
+        }
+    };
+    let mut sent = 0;
+    for req in pending {
+        let (verdict, change) = if req.state == "approved" {
+            ("approved", format!("{} {} {}", req.list, req.action, req.entry))
+        } else {
+            ("refused", format!("{} {} {}", req.list, req.action, req.entry))
+        };
+        let notice = NewMessage {
+            from: crate::store::REQUEST_FROM.into(),
+            to: req.asker.clone(),
+            kind: "fyi".into(),
+            subject: format!("request {} {verdict}: {change}", req.id),
+            body: format!(
+                "Your request {} was {verdict} by the owner.\nlist: {}\naction: {}\nentry: {}\n{}",
+                req.id,
+                req.list,
+                req.action,
+                req.entry,
+                if verdict == "approved" { "The list has changed." } else { "The list was not changed." }
+            ),
+            reply_to: String::new(),
+        };
+        let stored = st.store.lock().unwrap().answer_request(&req, &notice);
+        match stored {
+            Ok(Some(m)) => {
+                deliver(st, &m);
+                sent += 1;
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("agent-msg-bus: could not answer request {}: {e}", req.id),
+        }
+    }
+    sent
 }
 
 /// The longest a timer can be set ahead. A guard against a mistyped year, not a policy.
@@ -800,12 +937,23 @@ async fn set_timer(
              is never delivered its own mail, and a reminder is the one exception"
         ));
     }
+    if let Some(refused) = send_limit_refusal(&st, bearer.as_deref(), "timer", &b.from, &b.to) {
+        return refused;
+    }
     let nm = NewMessage { from: b.from, to: b.to, kind, subject: b.subject, body: b.body, reply_to: b.reply_to };
     let due_ts = crate::store::ts_of(due);
     let store = st.store.lock().unwrap();
+    // A timer to a group is refused now if the group is unknown or empty, as a send would be; its
+    // members are taken when it comes due.
+    match store.group_refusal(&nm.to) {
+        Ok(Some(why)) => return bad_request(&why),
+        Ok(None) => {}
+        Err(e) => return server_error(e),
+    }
+    let group = crate::store::is_group_address(&nm.to);
     // As `/send` does, now rather than when it fires: a reminder to a mistyped address would
     // otherwise be found out hours later, in a mailbox nobody reads.
-    let known = store.recipient_is_known(&nm.to).unwrap_or(true);
+    let known = group || store.recipient_is_known(&nm.to).unwrap_or(true);
     let note = (!known).then(|| {
         format!(
             "WARNING: no registration answers to '{}'. The timer is held, but when it comes due \
@@ -814,7 +962,13 @@ async fn set_timer(
         )
     });
     match store.set_timer_signed(&nm, &due_ts, now, signed_by.as_deref()) {
-        Ok(id) => reply(serde_json::json!({"id": id, "due": due_ts, "recipient_known": known, "note": note}), warning),
+        Ok(id) => {
+            let mut v = serde_json::json!({"id": id, "due": due_ts, "recipient_known": known, "note": note});
+            if group {
+                v["group"] = serde_json::Value::Bool(true);
+            }
+            reply(v, warning)
+        }
         Err(e) => server_error(e),
     }
 }
@@ -967,7 +1121,7 @@ fn announce_cursor(st: &AppState, owner: &str, up_to: &str, by: Option<&str>) {
 fn refusal_response(why: &Refusal) -> Response {
     let status = match why {
         Refusal::NotFound => StatusCode::NOT_FOUND,
-        Refusal::Timer | Refusal::OtherRecipient => StatusCode::BAD_REQUEST,
+        Refusal::Timer | Refusal::OtherRecipient | Refusal::NoGroup(_) => StatusCode::BAD_REQUEST,
         Refusal::NotSender => StatusCode::FORBIDDEN,
         Refusal::Acked | Refusal::Withdrawn => StatusCode::CONFLICT,
     };
@@ -1071,6 +1225,9 @@ async fn replace(
         Ok(by) => by,
         Err(refused) => return refused.into_response(),
     };
+    if let Some(refused) = send_limit_refusal(&st, bearer.as_deref(), "replace", &m.from, &m.to) {
+        return refused;
+    }
     let nm = NewMessage { from: m.from, to: m.to, kind: m.kind, subject: m.subject, body: m.body, reply_to: m.reply_to };
     let stored = {
         let store = st.store.lock().unwrap();
@@ -1436,7 +1593,7 @@ async fn delete_orphan(
         Ok(w) => w,
         Err(why) => return forbidden(&why),
     };
-    if store.recipient_is_known(&msg.to).unwrap_or(true) {
+    if store.message_is_known(&msg).unwrap_or(true) {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -1559,6 +1716,9 @@ async fn migrate(
     let bearer = token_from(&headers, &q);
     if !st.auth.check(bearer.as_deref()) {
         return unauthorized();
+    }
+    if let Some(refused) = reserved_name(&b.from).or_else(|| reserved_name(&b.to)) {
+        return refused;
     }
     // Both ends: out of another machine's mailbox takes its mail, and into another machine's name
     // plants a mailbox and a cursor there.
@@ -1809,7 +1969,8 @@ async fn peers(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if !st.auth.check(token_from(&headers, &q).as_deref()) {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
         return unauthorized();
     }
     let include_provisional = matches!(q.get("all").map(|s| s.as_str()), Some("1") | Some("true"));
@@ -1843,6 +2004,21 @@ async fn peers(
     }
     regs.sort_by(|a, b| a.addr.cmp(&b.addr));
 
+    // A token whose sends are limited sees its own machine and the recipients on its lists, no more:
+    // the roster would otherwise name every address it may not send to.
+    let (limited_to, allowed) = if st.auth.token_is_limited(bearer.as_deref()) {
+        let mine = bearer.as_deref().and_then(|t| st.auth.machine_for(t)).unwrap_or_default().to_string();
+        let allowed = store.send_recipients_of_machine(&mine).unwrap_or_default();
+        (Some(mine), allowed)
+    } else {
+        (None, Vec::new())
+    };
+    let visible = |addr: &str, allowed: &[String]| match &limited_to {
+        Some(mine) => addr.split('/').next() == Some(mine.as_str()) || allowed.iter().any(|a| a == addr),
+        None => true,
+    };
+    regs.retain(|r| visible(&r.addr, &allowed));
+
     let known = regs
         .into_iter()
         .map(|r| KnownPeer {
@@ -1856,7 +2032,8 @@ async fn peers(
             cwd: r.cwd,
         })
         .collect();
-    Json(PeersOut { live: st.hub.live(), known }).into_response()
+    let live: Vec<String> = st.hub.live().into_iter().filter(|a| visible(a, &allowed)).collect();
+    Json(PeersOut { live, known }).into_response()
 }
 
 /// Lists a live socket as a member even when the stored flag says provisional, and repairs the flag.
@@ -1882,6 +2059,154 @@ fn promote_live_provisional(st: &AppState, store: &Store, regs: &mut Vec<Registr
         }
     }
     regs.sort_by(|a, b| a.addr.cmp(&b.addr));
+}
+
+// ---- requests to change a list ------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ListRequestBody {
+    /// The address that asks: the session's own, on the token's machine.
+    pub addr: String,
+    /// `group/<name>` or `send/<the asker's own address>`.
+    pub list: String,
+    /// `add` or `remove`.
+    pub action: String,
+    /// What to add or remove: for a group the asker's own repo mailbox, for a send list one recipient.
+    pub entry: String,
+    /// The asker's own words, shown to the owner as such.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// The notice the operator gets of a new request: what it says, who asked, the asker's words marked
+/// as theirs, and the command that approves it, with what the owner read in `--expect`. The list,
+/// entry and asker were checked to plain characters when stored; the reason is never in the command.
+fn request_notice(to: &str, req: &crate::store::ListRequest) -> NewMessage {
+    let verb = match (req.list.starts_with("group/"), req.action.as_str()) {
+        (true, "add") => "join",
+        (true, _) => "leave",
+        (false, "add") => "add a recipient to",
+        (false, _) => "remove a recipient from",
+    };
+    NewMessage {
+        from: crate::store::REQUEST_FROM.into(),
+        to: to.into(),
+        kind: "request".into(),
+        subject: format!("list request {}: {} asks to {verb} {}", req.id, req.asker, req.list),
+        body: format!(
+            "Request {id} is waiting for the owner.\n\
+             list:   {list}\n\
+             action: {action}\n\
+             entry:  {entry}\n\
+             asker:  {asker} (token of machine {machine})\n\
+             The asker's own words, not the broker's:\n> {reason}\n\n\
+             To approve, on the broker's host (the owner reads the line first):\n\
+             agent-msg-bus group approve {id} --expect \"{expect}\"\n\
+             To refuse:\n\
+             agent-msg-bus group refuse {id}\n",
+            id = req.id,
+            list = req.list,
+            action = req.action,
+            entry = req.entry,
+            asker = req.asker,
+            machine = req.machine,
+            reason = if req.reason.is_empty() { "(none given)" } else { req.reason.as_str() },
+            expect = req.expectation(),
+        ),
+        reply_to: String::new(),
+    }
+}
+
+/// A session asks to join or leave a group, or a limited sender asks for a recipient. Stored and
+/// nothing more: the owner decides at the host (`group approve`, `group refuse`); no route approves.
+///
+/// Bound to the token's own machine in every binding mode, because a request names an address and
+/// the owner's reading of it is what is trusted: the asker's address and, for a group, the repo
+/// mailbox asked for are of the token's machine, and a send list is the asker's own.
+async fn list_request(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    Json(b): Json<ListRequestBody>,
+) -> Response {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
+        return unauthorized();
+    }
+    // No token, no machine to bind to: a broker running open cannot take requests.
+    let Some(machine) = bearer.as_deref().and_then(|t| st.auth.machine_for(t)).map(str::to_string) else {
+        return forbidden("list requests need a token: this broker has none, so it cannot tell who is asking");
+    };
+    if let Some(refused) = reserved_name(&b.addr) {
+        return refused;
+    }
+    if b.addr.split('/').next() != Some(machine.as_str()) {
+        return forbidden(&format!(
+            "this token belongs to machine '{machine}', and '{}' is an address of another machine; a request is made only for the token's own machine",
+            b.addr
+        ));
+    }
+    let kind = match crate::store::list_kind(&b.list) {
+        Ok(k) => k,
+        Err(why) => return bad_request(&why),
+    };
+    if !matches!(b.action.as_str(), "add" | "remove") {
+        return bad_request("the action is `add` or `remove`");
+    }
+    if let Some(why) = crate::store::entry_refusal(&b.list, &b.entry, false) {
+        return bad_request(&why);
+    }
+    match kind {
+        crate::store::ListKind::Group => {
+            let own_repo = b.entry == b.addr || crate::store::is_session_address_of(&b.addr, &b.entry);
+            if b.entry.split('/').next() != Some(machine.as_str()) || !own_repo {
+                return forbidden(&format!(
+                    "a session asks for its own repo mailbox only: `{}` is not the repo mailbox of {}",
+                    b.entry, b.addr
+                ));
+            }
+        }
+        crate::store::ListKind::Send(sender) => {
+            if sender != b.addr {
+                return forbidden(&format!(
+                    "a sender asks for itself only: {} cannot ask about the list of {sender}",
+                    b.addr
+                ));
+            }
+        }
+    }
+    let outcome = st.store.lock().unwrap().request_list(&b.list, &b.action, &b.entry, &b.addr, &machine, &b.reason);
+    let (id, duplicate) = match outcome {
+        Ok(crate::store::RequestOutcome::Stored(id)) => (id, false),
+        Ok(crate::store::RequestOutcome::Duplicate(id)) => (id, true),
+        Ok(crate::store::RequestOutcome::Refused(why)) => {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({"error": why}))).into_response()
+        }
+        Err(e) => return server_error(e),
+    };
+    let mut notified = false;
+    if !duplicate {
+        let stored_req = st.store.lock().unwrap().request_by_id(id);
+        if let (Some(to), Ok(Some(req))) = (st.auth.requests_to(), stored_req) {
+            let stored = st.store.lock().unwrap().store_notice(&request_notice(to, &req));
+            match stored {
+                Ok(Some(m)) => {
+                    deliver(&st, &m);
+                    notified = true;
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("agent-msg-bus: could not send the notice of request {id}: {e}"),
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "request": id,
+        "state": "waiting",
+        "duplicate": duplicate,
+        "notified": notified,
+        "list": b.list, "action": b.action, "entry": b.entry,
+    }))
+    .into_response()
 }
 
 /// A refusal the caller can fix. Distinct from `server_error` so a deliberate "no" is never
@@ -1947,6 +2272,9 @@ async fn sub(
         if m.contains('*') || !m.contains('/') {
             return bad_request("member_of must be one mailbox address, such as machine/repo");
         }
+    }
+    if let Some(refused) = reserved_name(&p.addr).or_else(|| member_of.as_deref().and_then(reserved_name)) {
+        return refused;
     }
     let mut bound = vec![p.addr.as_str()];
     bound.extend(member_of.as_deref());
@@ -2055,7 +2383,7 @@ async fn drive(
         // step is easy to skip - and an unacked message then arrives again on every reconnect,
         // looking identical to a fresh duplicate. Saying "you have seen this and never acked it"
         // turns a silent repeat into a signal.
-        if send_msg(&mut tx, &m, true, named(mailbox).as_deref(), false).await.is_err() {
+        if send_msg(&mut tx, &m, true, named(mailbox).as_deref(), false, mailbox).await.is_err() {
             socket_gone(&st, &addr, conn_id);
             return;
         }
@@ -2081,7 +2409,7 @@ async fn drive(
             },
             msg = rx.recv() => match msg {
                 Some(Push::Msg { msg, mailbox, wake }) => {
-                    if send_msg(&mut tx, &msg, false, named(&mailbox).as_deref(), wake).await.is_err() { break; }
+                    if send_msg(&mut tx, &msg, false, named(&mailbox).as_deref(), wake, &mailbox).await.is_err() { break; }
                 }
                 Some(Push::Cursor { mailbox, up_to }) => {
                     let frame = serde_json::json!({"frame": "cursor", "mailbox": mailbox, "up_to": up_to});
@@ -2129,6 +2457,7 @@ async fn send_msg(
     replay: bool,
     mailbox: Option<&str>,
     wake: bool,
+    ack_as: &str,
 ) -> Result<(), axum::Error> {
     let mut v = serde_json::to_value(m).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(mb), Some(o)) = (mailbox, v.as_object_mut()) {
@@ -2149,7 +2478,9 @@ async fn send_msg(
                 serde_json::Value::String(format!(
                     "You have been sent this before and never acked it. If you have already handled \
                      it, run: agent-msg-bus ack {} {}",
-                    m.to, m.id
+                    // A group is not a mailbox: it is acked as the mailbox that was sent it.
+                    if m.group_members.is_some() { ack_as } else { m.to.as_str() },
+                    m.id
                 )),
             );
         }

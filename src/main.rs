@@ -61,6 +61,91 @@ enum KeyCmd {
     Public { key: String },
 }
 
+/// What a `group request` asks for.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RequestAction {
+    /// Add this session's repo mailbox to a group.
+    Join,
+    /// Take this session's repo mailbox off a group.
+    Leave,
+    /// Add a recipient to a send list (a sender asks for itself).
+    Add,
+    /// Take a recipient off a send list.
+    Remove,
+}
+
+/// The default database file, as `serve` has it.
+const DEFAULT_DB: &str = "agent-msg-bus.db";
+
+/// Groups and send lists. All but `request` work on the broker's database file, on the broker's
+/// host, with the broker running or not; the running broker sees the change at once.
+#[derive(Subcommand)]
+enum GroupCmd {
+    /// Put ENTRY on LIST: a member of a group (`group/home`: a repo address like machine-a/repo, or a
+    /// pattern like machine-a/*, never a session address) or a recipient on a send list
+    /// (`send/machine-a/repo`: an address or `group/<name>`). Done by the owner at the host.
+    Add {
+        list: String,
+        entry: String,
+        #[arg(long, default_value = DEFAULT_DB)]
+        db: String,
+    },
+    /// Take ENTRY off LIST.
+    Remove {
+        list: String,
+        entry: String,
+        #[arg(long, default_value = DEFAULT_DB)]
+        db: String,
+    },
+    /// Show the lists, or one list, with their entries.
+    List {
+        list: Option<String>,
+        #[arg(long, default_value = DEFAULT_DB)]
+        db: String,
+    },
+    /// Show the requests waiting for the owner (`--all`: the decided ones too), with the line
+    /// `approve --expect` needs.
+    Requests {
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value = DEFAULT_DB)]
+        db: String,
+    },
+    /// Approve request ID: make its change and mark it approved, in one step. --expect must be the
+    /// request's own line, `<list> <action> <entry>`, as read by the owner; a request that says
+    /// something else is not approved and the command prints what it does say. The asker is sent the
+    /// answer by the running broker.
+    Approve {
+        id: i64,
+        #[arg(long)]
+        expect: String,
+        #[arg(long, default_value = DEFAULT_DB)]
+        db: String,
+    },
+    /// Refuse request ID: mark it refused and change nothing else. The asker is sent the answer.
+    Refuse {
+        id: i64,
+        #[arg(long, default_value = DEFAULT_DB)]
+        db: String,
+    },
+    /// Ask the owner for a change to a list, over the broker: `join` or `leave` a group
+    /// (`group request join group/home --reason "..."`, for this session's repo mailbox), or `add` or
+    /// `remove` a recipient on the send list of the sender given with --from. Changes nothing until
+    /// the owner approves it at the host.
+    Request {
+        action: RequestAction,
+        list: String,
+        /// For add and remove: the recipient. For join and leave, this session's repo mailbox.
+        entry: Option<String>,
+        /// Why, in your own words: shown to the owner as yours.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// The address that asks. Default: this session's own address.
+        #[arg(long)]
+        from: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the broker.
@@ -110,6 +195,21 @@ enum Cmd {
         /// database, so a restart keeps it. See docs/session-mailboxes.md.
         #[arg(long, num_args = 0..=1, default_missing_value = "30m", value_name = "DURATION")]
         drain_after: Option<String>,
+        /// Limit this machine's token to sending only to the recipients on its senders' lists (`group
+        /// add send/<sender address> <recipient>`), and bind it to its own machine's addresses and
+        /// mail whatever --token-binding and --read-binding say. A sender with no list reaches
+        /// nobody. Repeatable. A machine with no token, or --insecure-no-auth, ends the start.
+        #[arg(long, value_name = "MACHINE")]
+        limit_sends: Vec<String>,
+        /// Send the owner's session a message when a new list request arrives, to this address. Absent:
+        /// requests are stored and nobody is told (`group requests` lists them).
+        #[arg(long, value_name = "ADDRESS")]
+        requests_to: Option<String>,
+    },
+    /// Broadcast groups and send lists. See `group --help` and docs/broadcast-groups.md.
+    Group {
+        #[command(subcommand)]
+        cmd: GroupCmd,
     },
     /// Keys for signed senders. Run by a person, never by a session.
     Key {
@@ -664,6 +764,113 @@ fn resolve_conn(cli: &Cli) -> (String, String, String) {
     (url, token, ca_file)
 }
 
+/// `group add|remove|list|requests|approve|refuse`: the database file is opened, no broker is
+/// contacted. A broker running on the file sees the change on its next request.
+fn group_host(cmd: &GroupCmd) -> ! {
+    let open = |db: &str| match agent_msg_bus::store::Store::open(db) {
+        Ok(s) => s,
+        Err(e) => fail(&format!("cannot open database {db}: {e}")),
+    };
+    let sql = |e: rusqlite::Error| -> ! { fail(&e.to_string()) };
+    match cmd {
+        GroupCmd::Add { list, entry, db } => match open(db).list_add(list, entry).unwrap_or_else(|e| sql(e)) {
+            Ok(true) => println!("added {entry} to {list}"),
+            Ok(false) => println!("{entry} is on {list} already"),
+            Err(why) => fail(&why),
+        },
+        GroupCmd::Remove { list, entry, db } => match open(db).list_remove(list, entry).unwrap_or_else(|e| sql(e)) {
+            Ok(true) => println!("removed {entry} from {list}"),
+            Ok(false) => println!("{entry} is not on {list}"),
+            Err(why) => fail(&why),
+        },
+        GroupCmd::List { list, db } => {
+            let lists = open(db).all_lists(None).unwrap_or_else(|e| sql(e));
+            let shown: Vec<_> = lists.iter().filter(|(l, _)| list.as_ref().is_none_or(|w| w == l)).collect();
+            if shown.is_empty() {
+                println!("no entries{}", list.as_ref().map(|l| format!(" on {l}")).unwrap_or_default());
+            }
+            for (l, entries) in shown {
+                println!("{l}");
+                for e in entries {
+                    println!("  {e}");
+                }
+            }
+        }
+        GroupCmd::Requests { all, db } => {
+            let reqs = open(db).requests((!all).then_some("waiting")).unwrap_or_else(|e| sql(e));
+            if reqs.is_empty() {
+                println!("no requests{}", if *all { "" } else { " waiting" });
+            }
+            for r in reqs {
+                println!("{}  {}  {}", r.id, r.state, r.expectation());
+                println!("    asked by {} (machine {}) at {}", r.asker, r.machine, r.created_at);
+                println!("    their words: {}", if r.reason.is_empty() { "(none)" } else { &r.reason });
+                if r.state == "waiting" {
+                    println!("    approve: agent-msg-bus group approve {} --expect \"{}\"", r.id, r.expectation());
+                }
+            }
+        }
+        GroupCmd::Approve { id, expect, db } => match open(db).approve_request(*id, expect).unwrap_or_else(|e| sql(e)) {
+            Ok(r) => println!("approved request {id}: {}", r.expectation()),
+            Err(why) => fail(&why),
+        },
+        GroupCmd::Refuse { id, db } => match open(db).refuse_request(*id).unwrap_or_else(|e| sql(e)) {
+            Ok(r) => println!("refused request {id}: {}", r.expectation()),
+            Err(why) => fail(&why),
+        },
+        GroupCmd::Request { .. } => unreachable!("goes through the broker"),
+    }
+    std::process::exit(0)
+}
+
+fn fail(why: &str) -> ! {
+    eprintln!("agent-msg-bus: {why}");
+    std::process::exit(1)
+}
+
+/// `group request`: the address that asks and, for join and leave, its repo mailbox, from this
+/// session unless given.
+fn group_request(
+    c: &Client,
+    action: RequestAction,
+    list: &str,
+    entry: Option<&str>,
+    reason: &str,
+    from: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let own = || -> Option<agent_msg_bus::hook::Identity> {
+        let cfg = agent_msg_bus::hook::load_config()?;
+        let cwd = std::env::current_dir().ok()?.to_string_lossy().to_string();
+        let session = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
+        Some(agent_msg_bus::hook::derive_identity(&cfg.machine, &cwd, &session, true))
+    };
+    let from_addr = match from {
+        Some(f) => f.to_string(),
+        None => own().map(|i| i.address).ok_or("cannot tell this session's address: pass --from")?,
+    };
+    let (wire, entry) = match action {
+        RequestAction::Join | RequestAction::Leave => {
+            let entry = match entry {
+                Some(e) => e.to_string(),
+                None => own().map(|i| i.repo_address).ok_or("cannot tell this session's repo mailbox: name it after the group")?,
+            };
+            (if matches!(action, RequestAction::Join) { "add" } else { "remove" }, entry)
+        }
+        RequestAction::Add | RequestAction::Remove => {
+            let entry = entry.ok_or("name the recipient after the list")?.to_string();
+            (if matches!(action, RequestAction::Add) { "add" } else { "remove" }, entry)
+        }
+    };
+    let v = c.list_request(&from_addr, list, wire, &entry, reason)?;
+    let id = v["request"].as_i64().unwrap_or_default();
+    if v["duplicate"].as_bool() == Some(true) {
+        println!("request {id} is waiting already: {list} {wire} {entry}");
+    } else {
+        println!("request {id} stored, waiting for the owner: {list} {wire} {entry}");
+    }
+    Ok(())
+}
+
 /// `key new` and `key public`: no broker is contacted.
 fn key_command(cmd: &KeyCmd) {
     let result: Result<(), String> = match cmd {
@@ -712,7 +919,21 @@ fn cli_client(url: &str, token: &str, ca_file: &str) -> Client {
     )
 }
 
+/// The command line has grown past what the main thread's 1 MB stack on Windows holds in a debug
+/// build (parsing alone overflowed it), so everything runs on a thread with room.
 fn main() {
+    let run = std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(real_main);
+    match run.map(|h| h.join()) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => std::process::exit(101),
+        Err(e) => {
+            eprintln!("agent-msg-bus: cannot start: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn real_main() {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Serve {
@@ -727,6 +948,8 @@ fn main() {
             sweep_minutes,
             provisional_hours,
             drain_after,
+            limit_sends,
+            requests_to,
         } => {
             let drain_grace = drain_after.as_deref().map(|d| {
                 agent_msg_bus::server::parse_duration(d).unwrap_or_else(|why| {
@@ -746,8 +969,11 @@ fn main() {
                 sweep_minutes,
                 provisional_hours,
                 drain_grace,
+                &limit_sends,
+                requests_to.as_deref(),
             )
         }
+        Cmd::Group { cmd: ref gcmd } if !matches!(gcmd, GroupCmd::Request { .. }) => group_host(gcmd),
         Cmd::Relay { ref listen } => {
             let listen = listen.clone();
             let (url, token, ca_file) = resolve_conn(&cli);
@@ -1493,6 +1719,8 @@ async fn serve(
     sweep_minutes: u64,
     provisional_hours: i64,
     drain_grace: Option<std::time::Duration>,
+    limit_sends: &[String],
+    requests_to: Option<&str>,
 ) {
     let auth = match (tokens, insecure) {
         (Some(path), _) => match Auth::from_file(path) {
@@ -1538,6 +1766,28 @@ async fn serve(
             std::process::exit(1);
         }
     };
+    // A machine with no token, or no tokens at all, ends the start, naming it.
+    let auth = match auth.with_send_limits(limit_sends) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("agent-msg-bus: refusing to start: {e}");
+            std::process::exit(1);
+        }
+    };
+    let auth = match requests_to {
+        None => auth,
+        Some(a) => auth.with_requests_to(a).unwrap_or_else(|e| {
+            eprintln!("agent-msg-bus: refusing to start: {e}");
+            std::process::exit(1);
+        }),
+    };
+    if !limit_sends.is_empty() {
+        eprintln!(
+            "agent-msg-bus: send limit: {} may send only to the recipients on its senders' lists, \
+             and is held to its own machine's addresses and mail.",
+            limit_sends.join(", ")
+        );
+    }
     if tokens.is_some() {
         let all = matches!(read_binding, Binding::Enforce);
         let who = match (all, read_enforce.is_empty()) {
@@ -2082,7 +2332,10 @@ fn run_client(cli: &Cli) {
             })
             .map_err(Into::into),
         Cmd::SubUrl { addr } => c.sub_url(addr).map(|u| println!("{u}")).map_err(Into::into),
-        Cmd::Serve { .. } | Cmd::Key { .. } | Cmd::Relay { .. } | Cmd::SessionStart | Cmd::Whoami { .. } | Cmd::Job { .. }
+        Cmd::Group { cmd: GroupCmd::Request { action, list, entry, reason, from } } => {
+            group_request(&c, *action, list, entry.as_deref(), reason, from.as_deref())
+        }
+        Cmd::Serve { .. } | Cmd::Group { .. } | Cmd::Key { .. } | Cmd::Relay { .. } | Cmd::SessionStart | Cmd::Whoami { .. } | Cmd::Job { .. }
         | Cmd::Watch { .. } | Cmd::Update { .. } | Cmd::SelfUpdate { .. } => {
             unreachable!("handled in main")
         }

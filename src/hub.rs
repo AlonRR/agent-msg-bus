@@ -257,6 +257,13 @@ pub struct Auth {
     read_binding: Binding,
     /// Machines whose tokens are held to their own mail whatever `read_binding` says.
     read_enforced: Vec<String>,
+    /// Machines whose tokens may send only to the recipients on their senders' lists
+    /// (`serve --limit-sends`, docs/broadcast-groups.md). Such a token is also held to its own
+    /// machine's addresses on every route, and reads only its own machine's mail, whatever
+    /// `--token-binding` and `--read-binding` say.
+    send_limited: Vec<String>,
+    /// Where the notice of a new list request goes (`serve --requests-to`), if anywhere.
+    requests_to: Option<String>,
     /// The addresses that sign, and the signatures seen lately. Empty unless `serve --keys`.
     signers: crate::sign::Signers,
 }
@@ -275,6 +282,16 @@ impl Auth {
         let raw = std::fs::read_to_string(path)?;
         let map: HashMap<String, String> = serde_json::from_str(&raw)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // `group/` is where broadcast groups live; a token for that machine would own addresses there.
+        if map.contains_key(crate::store::GROUP_MACHINE) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "the machine name `{}` is reserved for broadcast groups: no token may belong to it",
+                    crate::store::GROUP_MACHINE
+                ),
+            ));
+        }
         // file is machine -> token; index by token for lookup
         let tokens = map.into_iter().map(|(machine, token)| (token, machine)).collect();
         Ok(Auth {
@@ -283,6 +300,8 @@ impl Auth {
             binding: Binding::Warn,
             read_binding: Binding::Warn,
             read_enforced: Vec::new(),
+            send_limited: Vec::new(),
+            requests_to: None,
             signers: crate::sign::Signers::none(),
         })
     }
@@ -301,6 +320,68 @@ impl Auth {
             }
         }
         Ok(Auth { read_binding: default, read_enforced: enforced.to_vec(), ..self })
+    }
+
+    /// Limit the sends of these machines' tokens (`serve --limit-sends`). A machine no token belongs
+    /// to is an error naming it, and so is a broker with no tokens at all: a limit that is not there
+    /// must not look as if it were.
+    pub fn with_send_limits(self, machines: &[String]) -> Result<Auth, String> {
+        if !machines.is_empty() && self.disabled {
+            return Err("--limit-sends needs --tokens: with --insecure-no-auth no token belongs to a machine, so nothing can be limited".into());
+        }
+        for m in machines {
+            if !self.tokens.values().any(|known| known == m) {
+                return Err(format!("--limit-sends {m}: no token belongs to a machine of that name"));
+            }
+        }
+        Ok(Auth { send_limited: machines.to_vec(), ..self })
+    }
+
+    /// Where a new list request's notice is sent. `addr` must be one mailbox address.
+    pub fn with_requests_to(self, addr: &str) -> Result<Auth, String> {
+        let ok = addr.matches('/').count() == 1
+            && !addr.contains('*')
+            && !addr.starts_with('/')
+            && !addr.ends_with('/')
+            && !addr.chars().any(|c| c.is_whitespace() || c.is_control())
+            && !crate::store::is_group_machine(addr);
+        if !ok {
+            return Err(format!("--requests-to {addr}: give one mailbox address such as machine-a/repo"));
+        }
+        Ok(Auth { requests_to: Some(addr.to_string()), ..self })
+    }
+
+    pub fn requests_to(&self) -> Option<&str> {
+        self.requests_to.as_deref()
+    }
+
+    /// Is this token one whose sends are limited?
+    pub fn token_is_limited(&self, bearer: Option<&str>) -> bool {
+        bearer.and_then(|t| self.machine_for(t)).is_some_and(|m| self.send_limited.iter().any(|l| l == m))
+    }
+
+    /// Is a send as `from` under the limit: by this token's machine, or by the machine `from` is on?
+    /// Either is enough, so a token cannot leave the limit by naming a sender on another machine, and
+    /// an unlimited token cannot send as a limited machine's sender to get round its list.
+    pub fn send_limit_applies(&self, bearer: Option<&str>, from: &str) -> bool {
+        if self.disabled || self.send_limited.is_empty() {
+            return false;
+        }
+        let theirs = from.split_once('/').map_or(from, |(m, _)| m);
+        self.token_is_limited(bearer) || self.send_limited.iter().any(|l| l == theirs)
+    }
+
+    pub fn is_send_limited_machine(&self, machine: &str) -> bool {
+        self.send_limited.iter().any(|l| l == machine)
+    }
+
+    /// The token binding that holds here. Always enforced when the bearer is a limited machine, whatever the mode.
+    pub fn binding_for(&self, bearer: Option<&str>) -> Binding {
+        if self.token_is_limited(bearer) {
+            Binding::Enforce
+        } else {
+            self.binding
+        }
     }
 
     /// Name the addresses that must sign. Only ever set here, at start, from the operator's keys
@@ -323,6 +404,8 @@ impl Auth {
             binding: Binding::Warn,
             read_binding: Binding::Warn,
             read_enforced: Vec::new(),
+            send_limited: Vec::new(),
+            requests_to: None,
             signers: crate::sign::Signers::none(),
         }
     }
@@ -349,7 +432,9 @@ impl Auth {
     /// `mismatch` has already found to be one.
     pub fn read_binding(&self, bearer: Option<&str>) -> Binding {
         match bearer.and_then(|t| self.machine_for(t)) {
-            Some(m) if self.read_enforced.iter().any(|e| e == m) => Binding::Enforce,
+            Some(m) if self.read_enforced.iter().any(|e| e == m) || self.send_limited.iter().any(|e| e == m) => {
+                Binding::Enforce
+            }
             _ => self.read_binding,
         }
     }

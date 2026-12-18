@@ -319,6 +319,7 @@ impl Client {
             },
         );
         let v = self.post("/send", msg)?;
+        group_ack(to, &v)?;
         if key.is_some() && v.get("key").and_then(|x| x.as_bool()) != Some(true) {
             return Err(ClientError::Http(format!(
                 "this broker does not support --key, so the message may have been stored without its \
@@ -381,6 +382,7 @@ impl Client {
             },
         );
         let v = editable_route(self.post("/replace", msg))?;
+        group_ack(to, &v)?;
         if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
             eprintln!("agent-msg-bus: {note}");
         }
@@ -626,11 +628,34 @@ impl Client {
         );
         let v = self.post("/timer", msg);
         let v = timers_route(v)?;
+        group_ack(to, &v)?;
         if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
             eprintln!("agent-msg-bus: {note}");
         }
         let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
         Ok((field("id"), field("due")))
+    }
+
+    /// Ask the owner to add or remove `entry` on `list` (`group/<name>` or `send/<addr>`), for
+    /// `addr`. Stored and nothing more: it changes nothing until the owner approves it at the host.
+    /// Returns the broker's answer, `{request, state, duplicate, notified, ...}`. A broker without
+    /// requests answers 404, which is an error rather than a request that was never stored.
+    pub fn list_request(
+        &self,
+        addr: &str,
+        list: &str,
+        action: &str,
+        entry: &str,
+        reason: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        let v = self.post(
+            "/list/request",
+            serde_json::json!({"addr": addr, "list": list, "action": action, "entry": entry, "reason": reason}),
+        )?;
+        if v.get("request").is_none() {
+            return Err(ClientError::Http("this broker did not answer with a request id: it may not support list requests".into()));
+        }
+        Ok(v)
     }
 
     /// Timers `addr` set, or that are held for it, soonest first.
@@ -713,6 +738,18 @@ fn unread_reply(v: &serde_json::Value) -> Result<(Vec<crate::store::Message>, us
         .map_err(|e| e.to_string())?;
     let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     Ok((msgs, total))
+}
+
+/// A broker that predates groups stores mail to `group/<name>` for nobody and answers as for any
+/// send, so the reply must say `"group": true`; without it the message went nowhere.
+fn group_ack(to: &str, v: &serde_json::Value) -> Result<(), ClientError> {
+    if crate::store::is_group_address(to) && v.get("group").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(ClientError::Http(format!(
+            "this broker does not support groups, so the message to {to} was stored for nobody (id {}): nothing will receive it",
+            v.get("id").and_then(|x| x.as_str()).unwrap_or("not given")
+        )));
+    }
+    Ok(())
 }
 
 pub fn urlencode(s: &str) -> String {

@@ -595,6 +595,57 @@ agent-msg-bus remind <me> --cancel <timer id>
 - **Repeating reminders** are not built in: set the next one when you handle the current one.
 - **Needs broker 0.4.37 or later.** An older broker answers 404, and the client says so.
 
+## Broadcast groups and send lists
+
+A wildcard (`machine-a/*`) matches names, so it also takes in every mailbox added later. A **group**
+is an address such as `group/home` whose members the owner listed; sending to it reaches those
+members and nobody else.
+
+```bash
+agent-msg-bus send --from <me> --to group/home --subject "..." --body "..."
+```
+
+- **The members are fixed when the message is sent.** Someone who joins later does not get old
+  broadcasts, and someone who leaves keeps what was already sent. A replacement (`--replaces`) is a
+  message sent then, so it takes the members as they are then; a group that has gone empty refuses it
+  and the original stays. A held send to a group (`--at`, `--in`) takes its members when it comes due,
+  and is dropped, with a line in the broker's log, if the group has none left.
+- **Members are repo addresses (`machine-a/repo`) or patterns (`machine-a/*`), never session
+  addresses and never another group.** Every session of a repo reads its repo mailbox already.
+- **An unknown or empty group is refused (400) and nothing is stored.** The reply to a group send
+  says `"group": true`, and `send` fails without it: an older broker stores mail to `group/home` for
+  nobody and says nothing.
+- `*/*` does not reach a group, a group does not reach another group, and nothing can register,
+  subscribe, migrate or send as an address on the machine `group`.
+- Ack, receipts, withdraw, `read` and the repeat key work as for a wildcard: one row, each mailbox
+  its own cursor, acked once any member has acked it. The delivered message names the group as its
+  recipient; the member list is shown to nobody. A signed send is signed over `to`, so the signature
+  covers the group's name, not who was in it.
+
+### Asking to join, leave, or send somewhere
+
+```bash
+agent-msg-bus group request join group/home --reason "the lab machine needs these"
+agent-msg-bus group request leave group/home --reason "retired"
+agent-msg-bus group request add send/machine-a/env-1 machine-b/repo --from machine-a/env-1 --reason "..."
+```
+
+A request is stored, with an id, and **changes nothing**. It is bound to the token's own machine
+whatever the broker's binding mode: a session asks only for its own repo mailbox, and a sender only
+for itself, and a name or entry with a quote, space or other odd character, or a `*`, is refused.
+The same request twice is one request; at most 5 wait per asker. The reason is your own words and
+the owner sees it marked as yours. The owner decides at the broker's host (docs/operations.md), and
+the broker then sends you a message with the answer. Needs a broker with groups: an older one answers 404.
+
+### Senders limited to a list
+
+A broker may limit a machine's token (`serve --limit-sends`): its senders may send only to the
+recipients on their own list (`send/<sender address>`), an exact address or a group, never a pattern.
+A refused send is a 403 and nothing is stored, on `send`, `--replaces` and `--at/--in` alike. A
+sender with no list reaches nobody, under any name; it must send as the exact name that has a list.
+`peers` shows such a token its own machine's addresses and the recipients on its lists only, and it
+reads only its own machine's mail. Ask for a recipient with `group request add`.
+
 ## Taking a message back, and knowing it arrived
 
 A message is the sender's to change only until the recipient has acked it. After that they may have

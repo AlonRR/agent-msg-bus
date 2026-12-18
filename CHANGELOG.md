@@ -33,6 +33,20 @@ explicitly not part of it and can change in a patch.
 
 ### Added
 
+- **Broadcast groups, send lists and their requests (docs/broadcast-groups.md).** `group/<name>` is
+  an address whose members the owner lists with `group add|remove|list` at the broker's host, on the
+  database file, seen by the running broker at once. A send to it reaches the members as they were
+  when it was sent (the reply says `"group": true`, and the client fails without it); an unknown or
+  empty group is refused and nothing is stored. `group/` is a reserved machine name: a `tokens.json`
+  with it ends the start, and nothing registers, subscribes, migrates or sends as it.
+  `serve --limit-sends <machine>` limits that machine's token to the recipients on its senders' lists
+  (`send/<sender address>`): 403 and nothing stored on `/send`, `/replace` and `/timer`, a timer checked
+  again when due, `peers` cut to what it may reach, and the token held to its own machine's addresses
+  and mail. `group request join|leave|add|remove` stores a request (`/list/request`, bound to the
+  token's machine); `serve --requests-to <address>` sends a notice for each new one.
+  `group approve <id> --expect "<list> <action> <entry>"` and `group refuse <id>` decide it at the
+  host only (no route approves), and the broker sends the asker the answer. The database gains two
+  tables and one nullable column; an older broker opens it and stores group mail for nobody.
 - **A repeat key on sends: `send --key`, the field `key` on `/send`.** A sender whose answer was lost
   can send again with the same key: the broker answers with the first message's id and stores,
   pushes and receipts nothing new. The same key with different content is refused (409). The reply

@@ -109,6 +109,47 @@ stale addresses).
 - **Not covered:** `/pending` and `/status` follow `--token-binding`, and `peers` is open to every
   token.
 
+### Broadcast groups and send lists (`group`, `--limit-sends`, `--requests-to`)
+
+Design and reasons: docs/broadcast-groups.md. The lists live in the broker's database and are read at
+every send, so the commands below, run on the broker's host on its database file, take effect on a
+running broker at once. Add `--db <file>` if the service does not use the default `agent-msg-bus.db`.
+
+```bash
+agent-msg-bus group add group/home machine-a/repo          # a member: repo address or machine-a/*
+agent-msg-bus group remove group/home machine-a/repo
+agent-msg-bus group add send/machine-a/env-1 machine-b/repo # a recipient a limited sender may use (or group/home)
+agent-msg-bus group list [<list>]
+agent-msg-bus group requests [--all]                        # what is waiting, with its approve line
+agent-msg-bus group approve <id> --expect "<list> <action> <entry>"
+agent-msg-bus group refuse <id>
+```
+
+- **A group is `group/<name>`, a send list `send/<sender address>`.** Session addresses and other
+  groups are refused as members; a send list takes exact addresses and groups, never a pattern.
+- **`group/` is a reserved machine name.** `tokens.json` with a machine called `group` ends the start.
+  Nothing registers, subscribes, migrates or sends as an address under it.
+- **`serve --limit-sends <machine>`**, repeatable, limits that machine's token to its senders' lists.
+  A machine with no token, or `--insecure-no-auth`, ends the start. It also holds the token to its own
+  machine's addresses (as `--token-binding enforce`) and to its own machine's mail (as
+  `--read-enforce`), whatever those are set to: otherwise it could send as another machine's address
+  to get a receipt or notice to someone, or read what the roster hides. A sender with no list reaches
+  nobody, and a limit of a machine also applies to a sender of that machine named by another token. A
+  timer is checked again when it comes due and dropped (logged) if the list no longer allows it.
+- **A request** (`group request ...` on a session) is stored `waiting` and changes nothing. With
+  **`serve --requests-to <address>`** the broker sends that mailbox one message per new request, from
+  `broker/request`: the id, who asked, the asker's words marked as theirs, and the exact approve line.
+  Without it requests are stored and nobody is told (`group requests` lists them). At most 5 requests
+  wait per asker and 15 per machine.
+- **Approving is a host command only; no route on the network approves or refuses.**
+  `group approve <id> --expect "..."` needs `--expect` to equal what the request says (`group requests`
+  prints it); a mismatch changes nothing and prints what the request really says. It makes the change
+  and marks the request approved in one transaction. A request no longer waiting, or an unknown id,
+  fails. `group refuse` only marks it. The running broker sends the asker the answer within a second
+  (the host command writes no message, as the broker is the only writer of messages).
+- **Rolling back:** the database gains two tables and a nullable column, so an older broker opens it.
+  It stores mail to `group/home` for nobody, lists it as an orphan, and `orphans --delete` can remove it.
+
 ### Draining a gone session's mail (`--drain-after`)
 
 `serve --drain-after 30m` turns the drain on; without the flag nothing drains (`--drain-after` with

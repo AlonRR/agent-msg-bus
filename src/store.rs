@@ -62,6 +62,12 @@ pub struct Message {
     pub handled_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handled_at: Option<String>,
+    /// For a message sent to a group (`group/<name>`): the member addresses and patterns at the
+    /// moment it was sent. It reaches exactly these, never the group's name read as an address, and
+    /// the list is not shown to anyone, so it is off the wire (`serde(skip)`): a reader sees only
+    /// `to`. `None` for every other message.
+    #[serde(skip)]
+    pub group_members: Option<Vec<String>>,
 }
 
 /// What `row_sent_by` found.
@@ -76,6 +82,8 @@ struct SentRow {
     acting_id: String,
     /// The recipient whose mailbox `acting_id` is in: the copy's, or the same as `recipient`.
     acked_in: String,
+    /// The group snapshot of the message `acked_in` stands for: that of the original, none for a copy.
+    acked_members: Option<Vec<String>>,
 }
 
 fn message_row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
@@ -95,13 +103,14 @@ fn message_row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         original_id: r.get(12)?,
         handled_by: r.get(13)?,
         handled_at: r.get(14)?,
+        group_members: r.get::<_, Option<String>>(15)?.map(|s| s.split('\n').map(str::to_string).collect()),
     })
 }
 
 /// The columns `message_row` reads, in its order. One list, so a column added to `Message` cannot
 /// be missed by one of the queries that build it.
 const MESSAGE_COLS: &str = "id, ts, sender, recipient, kind, subject, body, reply_to, withdrawn_at, \
-     replaces, signed_by, drained_from, original_id, handled_by, handled_at";
+     replaces, signed_by, drained_from, original_id, handled_by, handled_at, group_members";
 
 /// The address delivery receipts come from. No client can send as it (`/send` refuses it), so a
 /// receipt is the broker's word and never a sender's claim. Not under any machine's name, so no
@@ -143,6 +152,8 @@ pub enum Refusal {
     Withdrawn,
     /// A replacement goes to the same recipient as what it replaces.
     OtherRecipient,
+    /// The replacement is for a group that is unknown or has no members now.
+    NoGroup(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -162,6 +173,7 @@ impl std::fmt::Display for Refusal {
                  Send a new message instead"
             }
             Refusal::OtherRecipient => "a replacement must go to the same recipient as the message it replaces",
+            Refusal::NoGroup(why) => why.as_str(),
         })
     }
 }
@@ -205,6 +217,13 @@ pub struct Timer {
     pub reply_to: String,
 }
 
+/// A timer `fire_due_checked` dropped, and why.
+pub type Dropped = (Timer, String);
+
+/// One receipt-asking message as `issue_receipts` reads it: id, sender, recipient, subject, original
+/// id and group members.
+type FlaggedRow = (String, String, String, String, Option<String>, Option<String>);
+
 /// What a send with a repeat key came to (`Store::send_keyed`). Each carries a message id.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyedSend {
@@ -214,6 +233,8 @@ pub enum KeyedSend {
     Repeat(String),
     /// The key belongs to this message, whose content is different; nothing was stored.
     Conflict(String),
+    /// Not stored, and why: the group it is addressed to is unknown or has no members.
+    Refused(String),
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +274,189 @@ pub fn addr_matches(pattern: &str, addr: &str) -> bool {
         }
     }
     walk(pattern.as_bytes(), addr.as_bytes())
+}
+
+/// The machine name no token may have, and no address may be on: `group/<name>` is a broadcast group
+/// (docs/broadcast-groups.md), a list of members kept by the broker, never a mailbox.
+pub const GROUP_MACHINE: &str = "group";
+
+/// The address list-request notices and answers come from. Like `RECEIPT_FROM`, no client can send as it.
+pub const REQUEST_FROM: &str = "broker/request";
+
+/// Is `s` on the reserved machine `group`: a group's name, or an attempt at an address under it?
+pub fn is_group_machine(s: &str) -> bool {
+    s.split('/').next() == Some(GROUP_MACHINE) && (s.contains('/') || s == GROUP_MACHINE)
+}
+
+/// Does `to` name a group: `group/` and something?
+pub fn is_group_address(to: &str) -> bool {
+    to.strip_prefix("group/").is_some_and(|n| !n.is_empty())
+}
+
+/// Does `m` reach the mailbox name `name`?
+///
+/// **The one place delivery is decided.** A message to a group reaches exactly the members it was
+/// sent to, as they were when it was sent, matched as patterns: its `to` is never read as an address,
+/// so a mailbox that happened to carry the group's name could not receive it. Every other message
+/// reaches what its `to` pattern matches.
+pub fn reaches(m: &Message, name: &str) -> bool {
+    match &m.group_members {
+        Some(members) => members.iter().any(|p| addr_matches(p, name)),
+        None => addr_matches(&m.to, name),
+    }
+}
+
+/// The characters a list name, an entry or an asker's address may be made of when a requester
+/// supplies them: letters, digits and `. _ - /`. No space, quote, control or shell character, and no
+/// `*`, so a request can say a name only, never a pattern.
+fn plain_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')
+}
+
+/// Is `s` one `machine/name` address with plain characters, each side starting with a letter or digit?
+fn is_plain_address(s: &str) -> bool {
+    let Some((machine, name)) = s.split_once('/') else { return false };
+    let start = |p: &str| p.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    s.len() <= 200
+        && s.chars().all(plain_name_char)
+        && !name.contains('/')
+        && start(machine)
+        && start(name)
+}
+
+/// Does the name part of `addr` end in `.` and eight lowercase hex digits: a session address?
+fn looks_like_session_address(addr: &str) -> bool {
+    let name = addr.split_once('/').map_or(addr, |(_, n)| n);
+    match name.rsplit_once('.') {
+        Some((_, id)) => id.len() == 8 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        None => false,
+    }
+}
+
+/// What a list is: a group's members, or the recipients a sender may send to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListKind {
+    /// `group/<name>`
+    Group,
+    /// `send/<machine>/<name>`: the recipients the sender `<machine>/<name>` may send to.
+    Send(String),
+}
+
+/// Why `list` is not a list name, or its kind.
+pub fn list_kind(list: &str) -> std::result::Result<ListKind, String> {
+    if let Some(name) = list.strip_prefix("group/") {
+        let ok = !name.is_empty()
+            && name.len() <= 100
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        return if ok {
+            Ok(ListKind::Group)
+        } else {
+            Err(format!("`{list}` is not a group name: `group/` and letters, digits, `.`, `_` or `-`"))
+        };
+    }
+    if let Some(sender) = list.strip_prefix("send/") {
+        return if is_plain_address(sender) && !is_group_machine(sender) && !sender.starts_with("broker/") {
+            Ok(ListKind::Send(sender.to_string()))
+        } else {
+            Err(format!("`{list}` is not a send list: `send/` and the sender's address, such as send/machine-a/repo"))
+        };
+    }
+    Err(format!("`{list}` is not a list: a group is `group/<name>`, a send list `send/<sender address>`"))
+}
+
+/// Why `entry` cannot go on `list`, or `None`. `host`: set by the owner at the host, who may put a
+/// pattern in a group; a requester's entry is a plain address only.
+pub fn entry_refusal(list: &str, entry: &str, host: bool) -> Option<String> {
+    let kind = match list_kind(list) {
+        Ok(k) => k,
+        Err(why) => return Some(why),
+    };
+    if entry.is_empty() || entry.len() > 200 {
+        return Some("an entry is 1 to 200 characters".into());
+    }
+    match kind {
+        ListKind::Group => {
+            if host {
+                if entry.chars().any(|c| c.is_whitespace() || c.is_control()) || !entry.contains('/') || entry.matches('/').count() != 1 {
+                    return Some(format!("`{entry}` is not a repo address or pattern like machine-a/repo or machine-a/*"));
+                }
+            } else if !is_plain_address(entry) {
+                return Some(format!("`{entry}` is not one plain address such as machine-a/repo"));
+            }
+            if is_group_machine(entry) {
+                return Some("a group's members are mailboxes: a group is not one, and none is on `group/`".into());
+            }
+            if looks_like_session_address(entry) {
+                return Some(format!(
+                    "`{entry}` is a session address, new with every session: list the repo address, which every session of the repo reads"
+                ));
+            }
+            None
+        }
+        ListKind::Send(_) => {
+            if let Some(name) = entry.strip_prefix("group/") {
+                return list_kind(&format!("group/{name}")).err().map(|_| format!("`{entry}` is not a group name"));
+            }
+            if entry.contains('*') {
+                return Some("a send list holds exact addresses and groups, never a pattern".into());
+            }
+            if !is_plain_address(entry) || is_group_machine(entry) || entry.starts_with("broker/") {
+                return Some(format!("`{entry}` is not one plain address such as machine-a/repo, or a group"));
+            }
+            None
+        }
+    }
+}
+
+/// One stored request to change a list (docs/broadcast-groups.md).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ListRequest {
+    pub id: i64,
+    pub list: String,
+    /// `add` or `remove`.
+    pub action: String,
+    pub entry: String,
+    /// The address that asked, and the machine of the token it asked with.
+    pub asker: String,
+    pub machine: String,
+    /// The asker's own words, cleaned and cut short.
+    pub reason: String,
+    /// `waiting`, `approved` or `refused`.
+    pub state: String,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+    /// When the asker was sent the answer, once it was.
+    pub answered_at: Option<String>,
+}
+
+impl ListRequest {
+    /// The text `group approve --expect` must be given: what the request says, in one line.
+    pub fn expectation(&self) -> String {
+        format!("{} {} {}", self.list, self.action, self.entry)
+    }
+}
+
+/// What storing a request came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestOutcome {
+    Stored(i64),
+    /// An identical request is waiting already; this is its id.
+    Duplicate(i64),
+    /// Not stored, and why.
+    Refused(String),
+}
+
+/// The most requests one asker may have waiting, and one machine's token.
+pub const REQUESTS_PER_ASKER: i64 = 5;
+pub const REQUESTS_PER_MACHINE: i64 = 15;
+/// The longest reason kept, in characters.
+pub const REASON_MAX: usize = 300;
+
+/// A reason as the asker's own words, safe to put in a message: control characters, line breaks
+/// included, become spaces, runs of spaces one, and the length is cut.
+pub fn clean_reason(r: &str) -> String {
+    let flat: String = r.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    flat.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(REASON_MAX).collect()
 }
 
 /// Does this string have the exact shape `mint_id` produces — `YYYYMMDDThhmmssmmm-nnnnnnnnn`?
@@ -521,6 +725,9 @@ impl Store {
             // The sender's own key for this send (`send_keyed`), so a repeat is recognised. NULL on a
             // message sent without one, and always on a drained copy.
             ("send_key", "ALTER TABLE messages ADD COLUMN send_key TEXT;"),
+            // For a message sent to a group: its members when it was sent, one per line. NULL on
+            // every other message, and on a message from before groups.
+            ("group_members", "ALTER TABLE messages ADD COLUMN group_members TEXT;"),
         ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1")?
@@ -553,6 +760,29 @@ impl Store {
                disconnected_at TEXT,
                drained_at TEXT,
                noticed_to TEXT NOT NULL DEFAULT ''
+             );
+             -- Broadcast groups and send lists (docs/broadcast-groups.md): one entry per row, under the
+             -- list's name, `group/<name>` or `send/<sender address>`. Read at every send, never kept in
+             -- memory, so a change made at the host holds at once.
+             CREATE TABLE IF NOT EXISTS list_entries(
+               list TEXT NOT NULL,
+               entry TEXT NOT NULL,
+               added_at TEXT NOT NULL,
+               PRIMARY KEY(list, entry)
+             );
+             -- A session's request to add or remove an entry. It changes nothing until it is approved.
+             CREATE TABLE IF NOT EXISTS list_requests(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               list TEXT NOT NULL,
+               action TEXT NOT NULL,
+               entry TEXT NOT NULL,
+               asker TEXT NOT NULL,
+               machine TEXT NOT NULL,
+               reason TEXT NOT NULL,
+               state TEXT NOT NULL DEFAULT 'waiting',
+               created_at TEXT NOT NULL,
+               decided_at TEXT,
+               answered_at TEXT
              );",
         )?;
         Ok(Store { conn })
@@ -807,7 +1037,7 @@ impl Store {
         let at = ts_of(now);
         let mut new_ids = Vec::new();
         for m in &pending {
-            if repo_names.iter().any(|n| addr_matches(&m.to, n)) {
+            if repo_names.iter().any(|n| reaches(m, n)) {
                 continue;
             }
             let id = self.refile(m, &repo, addr, now)?;
@@ -986,7 +1216,10 @@ impl Store {
     /// `send`, with the address whose key verified the request (or `None`), and optionally a
     /// receipt request. Only the broker's route handlers call this with `Some`.
     pub fn send_signed(&self, m: &NewMessage, receipt: bool, signed_by: Option<&str>) -> Result<String> {
-        self.insert(m, receipt, None, signed_by)
+        let tx = self.write_tx()?;
+        let id = self.insert(m, receipt, None, signed_by)?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// `send_signed`, with a key the sender chose for this one send. Keys are the sender's own: two
@@ -1020,6 +1253,9 @@ impl Store {
             Some((id, false)) => return Ok(KeyedSend::Conflict(id)),
             None => {}
         }
+        if let Some(why) = self.group_refusal(&m.to)? {
+            return Ok(KeyedSend::Refused(why));
+        }
         let id = self.insert(m, receipt, None, signed_by)?;
         self.conn.execute("UPDATE messages SET send_key = ?2 WHERE id = ?1", params![id, key])?;
         tx.commit()?;
@@ -1044,10 +1280,21 @@ impl Store {
         let newest: Option<String> =
             self.conn.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0))?;
         let (id, ts) = mint_after(newest.as_deref(), time::OffsetDateTime::now_utc());
+        // A message to a group keeps the members as they are now (docs/broadcast-groups.md). Read
+        // here, from the table, in the same transaction as the insert.
+        let members = if is_group_address(&m.to) {
+            let list = self.list_entries(&m.to)?;
+            if list.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(group_refusal_text(&m.to)));
+            }
+            Some(list.join("\n"))
+        } else {
+            None
+        };
         self.conn.execute(
-            "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, receipt, replaces, signed_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![id, ts, m.from, m.to, m.kind, m.subject, m.body, m.reply_to, receipt, replaces, signed_by],
+            "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, receipt, replaces, signed_by, group_members)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![id, ts, m.from, m.to, m.kind, m.subject, m.body, m.reply_to, receipt, replaces, signed_by, members],
         )?;
         Ok(id)
     }
@@ -1067,7 +1314,19 @@ impl Store {
     /// pattern reaches many, and once any of them has acked the message somebody may have acted on
     /// it, so any one cursor at or past `id` counts. A cursor that was set past a message without
     /// an ack, as a new address's is, still counts: it is the same cursor `pending_for` uses.
-    fn is_acked(&self, recipient: &str, id: &str) -> Result<bool> {
+    fn is_acked(&self, recipient: &str, members: Option<&[String]>, id: &str) -> Result<bool> {
+        // A group reaches its members as patterns, whatever its own name looks like.
+        if let Some(members) = members {
+            let mut stmt = self.conn.prepare("SELECT addr FROM cursors WHERE up_to >= ?1")?;
+            let owners = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+            for owner in owners {
+                let names = self.names_for(&owner?)?;
+                if names.iter().any(|n| members.iter().any(|p| addr_matches(p, n))) {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         if !recipient.contains('*') {
             let owner = self.mailbox_of(recipient)?;
             return Ok(self.cursor_of(&owner)?.as_str() >= id);
@@ -1090,7 +1349,7 @@ impl Store {
             return Ok(Err(Refusal::Timer));
         }
         let found = self.conn.query_row(
-            "SELECT sender, recipient, withdrawn_at FROM messages WHERE id = ?1",
+            "SELECT sender, recipient, withdrawn_at, group_members FROM messages WHERE id = ?1",
             params![id],
             |r| {
                 Ok(SentRow {
@@ -1099,6 +1358,7 @@ impl Store {
                     withdrawn: r.get::<_, Option<String>>(2)?.is_some(),
                     acting_id: String::new(),
                     acked_in: String::new(),
+                    acked_members: r.get::<_, Option<String>>(3)?.map(|s| s.split('\n').map(str::to_string).collect()),
                 })
             },
         );
@@ -1121,6 +1381,7 @@ impl Store {
                 if let Some((copy_id, copy_to, copy_withdrawn)) = copy {
                     row.acting_id = copy_id;
                     row.acked_in = copy_to;
+                    row.acked_members = None;
                     row.withdrawn = row.withdrawn || copy_withdrawn;
                 }
                 Ok(row)
@@ -1149,7 +1410,7 @@ impl Store {
         if row.withdrawn {
             return Ok(Ok(false));
         }
-        if self.is_acked(&row.acked_in, &row.acting_id)? {
+        if self.is_acked(&row.acked_in, row.acked_members.as_deref(), &row.acting_id)? {
             return Ok(Err(Refusal::Acked));
         }
         self.mark_withdrawn(id)?;
@@ -1192,8 +1453,13 @@ impl Store {
         if row.recipient != m.to {
             return Ok(Err(Refusal::OtherRecipient));
         }
-        if self.is_acked(&row.acked_in, &row.acting_id)? {
+        if self.is_acked(&row.acked_in, row.acked_members.as_deref(), &row.acting_id)? {
             return Ok(Err(Refusal::Acked));
+        }
+        // The replacement is a message sent now, so it takes the group's members as they are now.
+        // A group that has gone empty since refuses it, and the original stays as it was.
+        if let Some(why) = self.group_refusal(&m.to)? {
+            return Ok(Err(Refusal::NoGroup(why)));
         }
         self.mark_withdrawn(id)?;
         if row.acting_id != id {
@@ -1216,7 +1482,7 @@ impl Store {
                 .query_row("SELECT MIN(id) FROM messages WHERE replaces = ?1", params![id], |r| r.get(0))?;
             return Ok(Ok(by.map_or(State::Withdrawn, |by| State::Replaced { by })));
         }
-        let acked = self.is_acked(&row.acked_in, &row.acting_id)?;
+        let acked = self.is_acked(&row.acked_in, row.acked_members.as_deref(), &row.acting_id)?;
         Ok(Ok(if acked { State::Acked } else { State::Unread }))
     }
 
@@ -1259,6 +1525,18 @@ impl Store {
     /// Turn every timer due at `now` into an ordinary message, ids minted now, oldest due first.
     /// One transaction: a timer is either still held or delivered, never both and never neither.
     pub fn fire_due(&self, now: time::OffsetDateTime) -> Result<Vec<Message>> {
+        Ok(self.fire_due_checked(now, &|_, _| Ok(()))?.0)
+    }
+
+    /// `fire_due`, asking `allow` about each timer before it becomes a message. A timer `allow`
+    /// refuses, or whose group has no members now, is dropped (it is not held for another try) and
+    /// returned with the reason, for the caller to log. A timer to a group takes the group's members
+    /// as they are when it comes due: that is when it is sent.
+    pub fn fire_due_checked(
+        &self,
+        now: time::OffsetDateTime,
+        allow: &dyn Fn(&Store, &Timer) -> std::result::Result<(), String>,
+    ) -> Result<(Vec<Message>, Vec<Dropped>)> {
         let now_ts = ts_of(now);
         let tx = self.conn.unchecked_transaction()?;
         let due: Vec<Timer> = {
@@ -1270,13 +1548,34 @@ impl Store {
             rows.collect::<Result<Vec<_>>>()?
         };
         let mut ids = Vec::new();
+        let mut dropped = Vec::new();
         for t in &due {
+            let verdict = match allow(self, t) {
+                Err(why) => Err(why),
+                Ok(()) if is_group_address(&t.to) => {
+                    let list = self.list_entries(&t.to)?;
+                    if list.is_empty() {
+                        Err(group_refusal_text(&t.to))
+                    } else {
+                        Ok(Some(list.join("\n")))
+                    }
+                }
+                Ok(()) => Ok(None),
+            };
+            let members = match verdict {
+                Ok(m) => m,
+                Err(why) => {
+                    tx.execute("DELETE FROM timers WHERE id = ?1", params![t.id])?;
+                    dropped.push((t.clone(), why));
+                    continue;
+                }
+            };
             let newest: Option<String> = tx.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0))?;
             let (id, ts) = mint_after(newest.as_deref(), now);
             tx.execute(
-                "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, signed_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, (SELECT signed_by FROM timers WHERE id = ?9))",
-                params![id, ts, t.from, t.to, t.kind, t.subject, t.body, t.reply_to, t.id],
+                "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, signed_by, group_members)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, (SELECT signed_by FROM timers WHERE id = ?9), ?10)",
+                params![id, ts, t.from, t.to, t.kind, t.subject, t.body, t.reply_to, t.id, members],
             )?;
             tx.execute("DELETE FROM timers WHERE id = ?1", params![t.id])?;
             ids.push(id);
@@ -1288,7 +1587,7 @@ impl Store {
                 out.push(m);
             }
         }
-        Ok(out)
+        Ok((out, dropped))
     }
 
     /// Timers `addr` set, or that are held for it (or for a name it answers to), soonest first.
@@ -1397,10 +1696,15 @@ impl Store {
     /// *after* the alias has been written, and counting the predecessor's mail there would answer
     /// the wrong question. Paid once per migration, never per delivery.
     fn any_mail_addressed_to_name(&self, name: &str) -> Result<bool> {
-        let mut stmt = self.conn.prepare("SELECT DISTINCT recipient FROM messages")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut stmt = self.conn.prepare("SELECT DISTINCT recipient, group_members FROM messages")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
         for r in rows {
-            if addr_matches(&r?, name) {
+            let (recipient, members) = r?;
+            let hit = match members {
+                Some(m) => m.split('\n').any(|p| addr_matches(p, name)),
+                None => addr_matches(&recipient, name),
+            };
+            if hit {
                 return Ok(true);
             }
         }
@@ -1547,7 +1851,7 @@ impl Store {
         }
         let reaches = |m: &Message| {
             names.iter().any(|n| {
-                addr_matches(&m.to, n)
+                reaches(m, n)
                     && floors.iter().find(|(f, _)| f == n).is_none_or(|(_, floor)| m.id.as_str() > floor.as_str())
             })
         };
@@ -1650,24 +1954,28 @@ impl Store {
     /// Never for a withdrawn message: it was taken back, so nobody read it. A message a mailbox
     /// received that was addressed to a pattern is receipted by whichever mailbox acks it first.
     fn issue_receipts(&self, owner: &str, before: &str, up_to: &str) -> Result<Vec<String>> {
-        let flagged: Vec<(String, String, String, String, Option<String>)> = {
+        let flagged: Vec<FlaggedRow> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, sender, recipient, subject, original_id FROM messages
+                "SELECT id, sender, recipient, subject, original_id, group_members FROM messages
                   WHERE receipt = 1 AND receipted_at IS NULL AND withdrawn_at IS NULL
                     AND id > ?1 AND id <= ?2 AND sender <> ?3
                     AND id NOT IN (SELECT original_id FROM messages WHERE original_id IS NOT NULL)
                   ORDER BY id ASC",
             )?;
             let rows = stmt.query_map(params![before, up_to, owner], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
             })?;
             rows.collect::<Result<_>>()?
         };
         let names = self.names_for(owner)?;
         let now = ts_of(time::OffsetDateTime::now_utc());
         let mut made = Vec::new();
-        for (copy_id, sender, recipient, subject, original) in flagged {
-            if !names.iter().any(|n| addr_matches(&recipient, n)) {
+        for (copy_id, sender, recipient, subject, original, members) in flagged {
+            let hit = |n: &String| match &members {
+                Some(m) => m.split('\n').any(|p| addr_matches(p, n)),
+                None => addr_matches(&recipient, n),
+            };
+            if !names.iter().any(hit) {
                 continue;
             }
             self.conn.execute("UPDATE messages SET receipted_at = ?1 WHERE id = ?2", params![now, copy_id])?;
@@ -1711,7 +2019,7 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let m = row?;
-            if names.iter().any(|n| addr_matches(&m.to, n) || &m.from == n) {
+            if names.iter().any(|n| reaches(&m, n) || &m.from == n) {
                 out.push(m);
             }
         }
@@ -1889,6 +2197,23 @@ impl Store {
         Ok(false)
     }
 
+    /// Does a registered mailbox answer to what `m` was sent to? For a group message: to any of its
+    /// members, so a broadcast whose members exist is never an orphan, and one whose members all
+    /// went is.
+    pub fn message_is_known(&self, m: &Message) -> Result<bool> {
+        match &m.group_members {
+            None => self.recipient_is_known(&m.to),
+            Some(members) => {
+                for p in members {
+                    if self.recipient_is_known(p)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
     /// Messages addressed to something no registration answers to.
     ///
     /// This is storage with no owner: it is not a stale registry entry, so nothing enumerates it and
@@ -1915,7 +2240,7 @@ impl Store {
             if out.len() >= limit {
                 break;
             }
-            if keep(&m) && !self.recipient_is_known(&m.to)? {
+            if keep(&m) && !self.message_is_known(&m)? {
                 out.push(m);
             }
         }
@@ -1996,6 +2321,15 @@ impl Store {
     /// against every name the mailbox answers to, as live delivery is, so mail to a name a mailbox
     /// inherited by migration counts for it. Aliases are not mailboxes of their own.
     pub fn reached_by(&self, to: &str) -> Result<Vec<(String, String)>> {
+        self.reached_by_where(|n| addr_matches(to, n))
+    }
+
+    /// `reached_by` for a stored message, which for a group is its members as they were sent.
+    pub fn reached_by_message(&self, m: &Message) -> Result<Vec<(String, String)>> {
+        self.reached_by_where(|n| reaches(m, n))
+    }
+
+    fn reached_by_where(&self, hit: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT addr, machine FROM registry WHERE addr NOT IN (SELECT alias FROM aliases) ORDER BY addr",
         )?;
@@ -2003,7 +2337,7 @@ impl Store {
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
         let mut out = Vec::new();
         for (addr, machine) in rows {
-            if self.names_for(&addr)?.iter().any(|n| addr_matches(to, n)) {
+            if self.names_for(&addr)?.iter().any(|n| hit(n)) {
                 out.push((addr, machine));
             }
         }
@@ -2043,6 +2377,305 @@ impl Store {
             });
         }
         Ok(out)
+    }
+}
+
+/// Why a send to `group` is refused when it has no members: unknown and empty read the same, since a
+/// group exists only as its members.
+fn group_refusal_text(group: &str) -> String {
+    format!("`{group}` is unknown or has no members, so nothing was sent")
+}
+
+fn request_row(r: &rusqlite::Row) -> rusqlite::Result<ListRequest> {
+    Ok(ListRequest {
+        id: r.get(0)?,
+        list: r.get(1)?,
+        action: r.get(2)?,
+        entry: r.get(3)?,
+        asker: r.get(4)?,
+        machine: r.get(5)?,
+        reason: r.get(6)?,
+        state: r.get(7)?,
+        created_at: r.get(8)?,
+        decided_at: r.get(9)?,
+        answered_at: r.get(10)?,
+    })
+}
+
+const REQUEST_COLS: &str =
+    "id, list, action, entry, asker, machine, reason, state, created_at, decided_at, answered_at";
+
+/// Groups and send lists, and the requests to change them (docs/broadcast-groups.md). Every read is
+/// from the table, so a change made by `group add` at the host is seen by a running broker at once.
+impl Store {
+    /// The entries of `list`, sorted.
+    pub fn list_entries(&self, list: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT entry FROM list_entries WHERE list = ?1 ORDER BY entry")?;
+        let rows = stmt.query_map(params![list], |r| r.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// Every list with entries, under `prefix` (`group/`, `send/`) if given, each with its entries.
+    pub fn all_lists(&self, prefix: Option<&str>) -> Result<Vec<(String, Vec<String>)>> {
+        let mut stmt = self.conn.prepare("SELECT list, entry FROM list_entries ORDER BY list, entry")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for row in rows {
+            let (list, entry) = row?;
+            if prefix.is_some_and(|p| !list.starts_with(p)) {
+                continue;
+            }
+            match out.last_mut() {
+                Some((l, entries)) if *l == list => entries.push(entry),
+                _ => out.push((list, vec![entry])),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Why a send to `to` cannot be made, or `None`: `to` names a group that is unknown or empty, or
+    /// a group with a wildcard in it. Nothing is stored for a send this refuses.
+    pub fn group_refusal(&self, to: &str) -> Result<Option<String>> {
+        if !is_group_address(to) {
+            return Ok(None);
+        }
+        if list_kind(to).is_err() {
+            return Ok(Some(format!("`{to}` is not a group name: a group is `group/` and one plain name")));
+        }
+        Ok(self.list_entries(to)?.is_empty().then(|| group_refusal_text(to)))
+    }
+
+    /// Put `entry` on `list`, as the owner does at the host. `Ok(false)`: it was there already.
+    pub fn list_add(&self, list: &str, entry: &str) -> Result<std::result::Result<bool, String>> {
+        if let Some(why) = entry_refusal(list, entry, true) {
+            return Ok(Err(why));
+        }
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO list_entries(list, entry, added_at) VALUES (?1, ?2, ?3)",
+            params![list, entry, ts_of(time::OffsetDateTime::now_utc())],
+        )?;
+        Ok(Ok(n > 0))
+    }
+
+    /// Take `entry` off `list`. `Ok(false)`: it was not there.
+    pub fn list_remove(&self, list: &str, entry: &str) -> Result<std::result::Result<bool, String>> {
+        if let Err(why) = list_kind(list) {
+            return Ok(Err(why));
+        }
+        let n = self.conn.execute("DELETE FROM list_entries WHERE list = ?1 AND entry = ?2", params![list, entry])?;
+        Ok(Ok(n > 0))
+    }
+
+    /// May the sender `from`, on a machine whose sends are limited, send to `to`? `Err(why)`: no. The
+    /// list is `send/<from>`; a sender with none reaches nobody, a wildcard is never allowed, and a
+    /// group is allowed only if it is listed by name.
+    pub fn send_allowed(&self, from: &str, to: &str) -> Result<std::result::Result<(), String>> {
+        if to.contains('*') {
+            return Ok(Err(format!(
+                "{from}'s sends are limited to a list of recipients, and `{to}` is a pattern: a limited sender names each recipient"
+            )));
+        }
+        let list = format!("send/{from}");
+        let entries = self.list_entries(&list)?;
+        if entries.iter().any(|e| e == to) {
+            return Ok(Ok(()));
+        }
+        Ok(Err(if entries.is_empty() {
+            format!("{from}'s sends are limited and it has no list of recipients, so it may send to nobody; ask for `{to}` with `group request`")
+        } else {
+            format!("{from}'s sends are limited, and `{to}` is not on its list of recipients; ask for it with `group request`")
+        }))
+    }
+
+    /// Every recipient on a send list of a sender on `machine`.
+    pub fn send_recipients_of_machine(&self, machine: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT entry FROM list_entries WHERE substr(list, 1, length(?1)) = ?1 ORDER BY entry",
+        )?;
+        let rows = stmt.query_map(params![format!("send/{machine}/")], |r| r.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// Store a request to add or remove `entry` on `list`, for `asker` on `machine`. The caller has
+    /// checked who may ask for what; this checks the shape of every field, that the change is not a
+    /// no-op, that the same request is not waiting already, and the caps on what waits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_list(
+        &self,
+        list: &str,
+        action: &str,
+        entry: &str,
+        asker: &str,
+        machine: &str,
+        reason: &str,
+    ) -> Result<RequestOutcome> {
+        if !matches!(action, "add" | "remove") {
+            return Ok(RequestOutcome::Refused("the action is `add` or `remove`".into()));
+        }
+        if let Some(why) = entry_refusal(list, entry, false) {
+            return Ok(RequestOutcome::Refused(why));
+        }
+        if !is_plain_address(asker) || is_group_machine(asker) || !is_plain_address(&format!("{machine}/x")) {
+            return Ok(RequestOutcome::Refused(format!("`{asker}` is not one plain address")));
+        }
+        let tx = self.write_tx()?;
+        let present = self.list_entries(list)?.iter().any(|e| e == entry);
+        if (action == "add") == present {
+            return Ok(RequestOutcome::Refused(if present {
+                format!("`{entry}` is on {list} already")
+            } else {
+                format!("`{entry}` is not on {list}, so there is nothing to remove")
+            }));
+        }
+        let same: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM list_requests WHERE state = 'waiting' AND list = ?1 AND action = ?2 AND entry = ?3 AND asker = ?4",
+                params![list, action, entry, asker],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = same {
+            return Ok(RequestOutcome::Duplicate(id));
+        }
+        let waiting = |col: &str, v: &str| -> Result<i64> {
+            self.conn.query_row(
+                &format!("SELECT COUNT(*) FROM list_requests WHERE state = 'waiting' AND {col} = ?1"),
+                params![v],
+                |r| r.get(0),
+            )
+        };
+        if waiting("asker", asker)? >= REQUESTS_PER_ASKER {
+            return Ok(RequestOutcome::Refused(format!(
+                "{asker} has {REQUESTS_PER_ASKER} requests waiting already; wait for the owner to answer them"
+            )));
+        }
+        if waiting("machine", machine)? >= REQUESTS_PER_MACHINE {
+            return Ok(RequestOutcome::Refused(format!(
+                "machine {machine} has {REQUESTS_PER_MACHINE} requests waiting already; wait for the owner to answer them"
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO list_requests(list, action, entry, asker, machine, reason, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7)",
+            params![list, action, entry, asker, machine, clean_reason(reason), ts_of(time::OffsetDateTime::now_utc())],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        tx.commit()?;
+        Ok(RequestOutcome::Stored(id))
+    }
+
+    pub fn request_by_id(&self, id: i64) -> Result<Option<ListRequest>> {
+        self.conn
+            .query_row(&format!("SELECT {REQUEST_COLS} FROM list_requests WHERE id = ?1"), params![id], request_row)
+            .optional()
+    }
+
+    /// The requests in `state` (all of them for `None`), oldest first.
+    pub fn requests(&self, state: Option<&str>) -> Result<Vec<ListRequest>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {REQUEST_COLS} FROM list_requests WHERE (?1 IS NULL OR state = ?1) ORDER BY id"
+        ))?;
+        let rows = stmt.query_map(params![state], request_row)?;
+        rows.collect()
+    }
+
+    /// Approve request `id`: make its change and mark it approved, in one transaction. `expect` must
+    /// be what the request says (`ListRequest::expectation`); the owner read it, so a request that
+    /// says something else is not approved. `Err(why)` changes nothing; for a mismatch it says what
+    /// the request really says.
+    pub fn approve_request(&self, id: i64, expect: &str) -> Result<std::result::Result<ListRequest, String>> {
+        let tx = self.write_tx()?;
+        let Some(req) = self.request_by_id(id)? else {
+            return Ok(Err(format!("there is no request {id}")));
+        };
+        if req.state != "waiting" {
+            return Ok(Err(format!("request {id} is {} already; nothing was changed", req.state)));
+        }
+        if expect.trim() != req.expectation() {
+            return Ok(Err(format!(
+                "request {id} says `{}`, not `{}`; nothing was changed",
+                req.expectation(),
+                expect.trim()
+            )));
+        }
+        // Valid when it was stored; checked again, so a row put there by hand cannot slip a pattern in.
+        if let Some(why) = entry_refusal(&req.list, &req.entry, false) {
+            return Ok(Err(format!("request {id} cannot be applied: {why}")));
+        }
+        let now = ts_of(time::OffsetDateTime::now_utc());
+        if req.action == "add" {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO list_entries(list, entry, added_at) VALUES (?1, ?2, ?3)",
+                params![req.list, req.entry, now],
+            )?;
+        } else {
+            self.conn.execute("DELETE FROM list_entries WHERE list = ?1 AND entry = ?2", params![req.list, req.entry])?;
+        }
+        self.conn.execute(
+            "UPDATE list_requests SET state = 'approved', decided_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        tx.commit()?;
+        Ok(Ok(self.request_by_id(id)?.unwrap_or(req)))
+    }
+
+    /// Refuse request `id`: mark it refused, and change nothing else.
+    pub fn refuse_request(&self, id: i64) -> Result<std::result::Result<ListRequest, String>> {
+        let tx = self.write_tx()?;
+        let Some(req) = self.request_by_id(id)? else {
+            return Ok(Err(format!("there is no request {id}")));
+        };
+        if req.state != "waiting" {
+            return Ok(Err(format!("request {id} is {} already; nothing was changed", req.state)));
+        }
+        self.conn.execute(
+            "UPDATE list_requests SET state = 'refused', decided_at = ?2 WHERE id = ?1",
+            params![id, ts_of(time::OffsetDateTime::now_utc())],
+        )?;
+        tx.commit()?;
+        Ok(Ok(self.request_by_id(id)?.unwrap_or(req)))
+    }
+
+    /// Requests decided at the host whose asker has not been sent the answer yet.
+    pub fn unanswered_requests(&self) -> Result<Vec<ListRequest>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {REQUEST_COLS} FROM list_requests WHERE state <> 'waiting' AND answered_at IS NULL ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], request_row)?;
+        rows.collect()
+    }
+
+    /// Store the answer to decided request `req` as a message to its asker, and mark it answered, in
+    /// one transaction. The asker's mailbox gets a cursor first if it has none, so the answer is
+    /// unread there and never an orphan. Returns the message, for the caller to push.
+    pub fn answer_request(&self, req: &ListRequest, notice: &NewMessage) -> Result<Option<Message>> {
+        let tx = self.write_tx()?;
+        let open: bool = self
+            .conn
+            .query_row("SELECT answered_at IS NULL FROM list_requests WHERE id = ?1", params![req.id], |r| r.get(0))
+            .unwrap_or(false);
+        if !open {
+            return Ok(None);
+        }
+        let machine = req.asker.split('/').next().unwrap_or_default();
+        self.ensure_registered(&req.asker, machine)?;
+        let id = self.insert(notice, false, None, None)?;
+        self.conn.execute(
+            "UPDATE list_requests SET answered_at = ?2 WHERE id = ?1",
+            params![req.id, ts_of(time::OffsetDateTime::now_utc())],
+        )?;
+        tx.commit()?;
+        self.by_id(&id)
+    }
+
+    /// Store a notice to the operator of a new request. No transaction of its own: a notice is one
+    /// insert.
+    pub fn store_notice(&self, notice: &NewMessage) -> Result<Option<Message>> {
+        let tx = self.write_tx()?;
+        let id = self.insert(notice, false, None, None)?;
+        tx.commit()?;
+        self.by_id(&id)
     }
 }
 
