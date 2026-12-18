@@ -118,3 +118,17 @@ fn no_route_on_the_network_approves_or_refuses() {
     let (_, out, _) = b.host(&["requests"]);
     assert!(out.contains("waiting"), "{out}");
 }
+
+/// A confirmation hook outside this repo reads the command line, so both spellings are pinned: each
+/// is read as --expect, refused when it differs from the request, and approved when it is the same.
+#[test]
+fn expect_may_be_written_with_an_equals_sign() {
+    let b = rig();
+    let id = request(&b, C, "group/home", "add", C).to_string();
+    let (ok, _, err) = b.host(&["approve", &id, "--expect=group/home add machine-a/other"]);
+    assert!(!ok && err.contains("nothing was changed"), "{err}");
+    assert!(!members(&b, "group/home").contains(C));
+    let (ok, out, err) = b.host(&["approve", &format!("--expect=group/home add {C}"), &id]);
+    assert!(ok, "{out} {err}");
+    assert!(members(&b, "group/home").contains(C));
+}
