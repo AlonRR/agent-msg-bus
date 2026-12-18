@@ -253,6 +253,10 @@ pub struct Auth {
     tokens: HashMap<String, String>,
     disabled: bool,
     binding: Binding,
+    /// What to do when a token READS another machine's mail, for a machine not in `read_enforced`.
+    read_binding: Binding,
+    /// Machines whose tokens are held to their own mail whatever `read_binding` says.
+    read_enforced: Vec<String>,
     /// The addresses that sign, and the signatures seen lately. Empty unless `serve --keys`.
     signers: crate::sign::Signers,
 }
@@ -273,11 +277,30 @@ impl Auth {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         // file is machine -> token; index by token for lookup
         let tokens = map.into_iter().map(|(machine, token)| (token, machine)).collect();
-        Ok(Auth { tokens, disabled: false, binding: Binding::Warn, signers: crate::sign::Signers::none() })
+        Ok(Auth {
+            tokens,
+            disabled: false,
+            binding: Binding::Warn,
+            read_binding: Binding::Warn,
+            read_enforced: Vec::new(),
+            signers: crate::sign::Signers::none(),
+        })
     }
 
     pub fn with_binding(self, binding: Binding) -> Auth {
         Auth { binding, ..self }
+    }
+
+    /// How far a token may read: `default` for every machine, and enforce for each one in `enforced`.
+    /// A machine no token belongs to is an error naming it: a mistyped name would otherwise leave the
+    /// token it was meant for unlimited, with nothing to show it.
+    pub fn with_read_binding(self, default: Binding, enforced: &[String]) -> Result<Auth, String> {
+        for m in enforced {
+            if !self.tokens.values().any(|known| known == m) {
+                return Err(format!("--read-enforce {m}: no token belongs to a machine of that name"));
+            }
+        }
+        Ok(Auth { read_binding: default, read_enforced: enforced.to_vec(), ..self })
     }
 
     /// Name the addresses that must sign. Only ever set here, at start, from the operator's keys
@@ -294,7 +317,14 @@ impl Auth {
     /// end up here by omission: a missing tokens file is a hard startup error, not a silent
     /// downgrade to open access.
     pub fn disabled() -> Auth {
-        Auth { tokens: HashMap::new(), disabled: true, binding: Binding::Warn, signers: crate::sign::Signers::none() }
+        Auth {
+            tokens: HashMap::new(),
+            disabled: true,
+            binding: Binding::Warn,
+            read_binding: Binding::Warn,
+            read_enforced: Vec::new(),
+            signers: crate::sign::Signers::none(),
+        }
     }
 
     pub fn check(&self, token: Option<&str>) -> bool {
@@ -313,6 +343,15 @@ impl Auth {
 
     pub fn binding(&self) -> Binding {
         self.binding
+    }
+
+    /// What happens when this token reads another machine's mail. Only meaningful for a read that
+    /// `mismatch` has already found to be one.
+    pub fn read_binding(&self, bearer: Option<&str>) -> Binding {
+        match bearer.and_then(|t| self.machine_for(t)) {
+            Some(m) if self.read_enforced.iter().any(|e| e == m) => Binding::Enforce,
+            _ => self.read_binding,
+        }
     }
 
     /// Why this token may not act for `addr`, or `None` if it may.
@@ -344,7 +383,7 @@ mod binding_tests {
 
     fn auth() -> Auth {
         let tokens = [("tok-a".to_string(), "machine-a".to_string())].into_iter().collect();
-        Auth { tokens, disabled: false, binding: Binding::Warn, signers: crate::sign::Signers::none() }
+        Auth { tokens, disabled: false, ..Auth::disabled() }
     }
 
     #[test]

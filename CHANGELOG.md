@@ -40,6 +40,13 @@ explicitly not part of it and can change in a patch.
   broker ignores the field. A signed send with a key is signed over a version 2 encoding that
   covers it; every other signature is unchanged. Sends without a key behave as before. The database
   gains one nullable column, which an older build ignores.
+- **A limit on whose mail a token reads: `serve --read-binding warn|enforce` and
+  `--read-enforce <machine>`.** Any valid token could read any mailbox, list every machine's
+  undeliverable mail and retire every machine's stale addresses. Enforced, `/messages` refuses
+  another machine's mailbox (403), and `/orphans` and `/prune` cover only the token's own machine.
+  The default, `warn`, changes no answer and logs each such read; `--read-enforce` enforces for one
+  machine's token alone. The broker's service needs a flag for any of it to be enforced
+  (docs/operations.md).
 
 ## [0.5.3] — 2026-12-17
 

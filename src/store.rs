@@ -1895,6 +1895,15 @@ impl Store {
     /// neither `forget` nor `prune` can reach it. Without a way to list it, a mistyped recipient is
     /// accepted, stored forever, and invisible — the sender having been told it would be delivered.
     pub fn orphaned_messages(&self, limit: usize) -> Result<Vec<Message>> {
+        self.orphaned_messages_where(limit, |_| true)
+    }
+
+    /// The newest `limit` orphaned messages among those `keep` accepts.
+    pub fn orphaned_messages_where(
+        &self,
+        limit: usize,
+        keep: impl Fn(&Message) -> bool,
+    ) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(
             &format!("SELECT {MESSAGE_COLS}
                FROM messages ORDER BY id DESC"),
@@ -1906,7 +1915,7 @@ impl Store {
             if out.len() >= limit {
                 break;
             }
-            if !self.recipient_is_known(&m.to)? {
+            if keep(&m) && !self.recipient_is_known(&m.to)? {
                 out.push(m);
             }
         }

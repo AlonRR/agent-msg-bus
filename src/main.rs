@@ -81,6 +81,15 @@ enum Cmd {
         /// sender; `enforce` refuses it with a 403. A token's machine is its key in the tokens file.
         #[arg(long, value_enum, default_value = "warn")]
         token_binding: Binding,
+        /// What to do when a token reads another machine's mail: `read` of its mailboxes, and the
+        /// other machines' part of `orphans` and `prune`. `warn` answers as before and writes a line
+        /// to the broker's log; `enforce` refuses the read (403) and leaves that part out.
+        #[arg(long, value_enum, default_value = "warn")]
+        read_binding: Binding,
+        /// Enforce the read limit for this machine's token, whatever --read-binding says. Repeatable.
+        /// A machine with no token in the tokens file ends the start.
+        #[arg(long, value_name = "MACHINE")]
+        read_enforce: Vec<String>,
         /// JSON file of {"address": "<64 hex characters: that address's Ed25519 public key>"}. A
         /// request for an address listed here that carries a valid signature is stored marked
         /// `signed_by`. Read once, at start; no request can add or change a key. Absent: no address
@@ -712,6 +721,8 @@ fn main() {
             tokens,
             insecure_no_auth,
             token_binding,
+            read_binding,
+            read_enforce,
             keys,
             sweep_minutes,
             provisional_hours,
@@ -729,6 +740,8 @@ fn main() {
                 tokens.as_deref(),
                 insecure_no_auth,
                 token_binding,
+                read_binding,
+                &read_enforce,
                 keys.as_deref(),
                 sweep_minutes,
                 provisional_hours,
@@ -1474,6 +1487,8 @@ async fn serve(
     tokens: Option<&str>,
     insecure: bool,
     binding: Binding,
+    read_binding: Binding,
+    read_enforce: &[String],
     keys: Option<&str>,
     sweep_minutes: u64,
     provisional_hours: i64,
@@ -1512,6 +1527,26 @@ async fn serve(
             std::process::exit(1);
         }
     };
+
+    // With no tokens there is nobody to limit, so this also refuses --insecure-no-auth with a
+    // --read-enforce, rather than run with a limit that is not there.
+    let auth = match auth.with_read_binding(read_binding, read_enforce) {
+        Ok(a) => a,
+        Err(e) => {
+            let open = if tokens.is_none() { " (with --insecure-no-auth nothing can be limited)" } else { "" };
+            eprintln!("agent-msg-bus: refusing to start: {e}{open}");
+            std::process::exit(1);
+        }
+    };
+    if tokens.is_some() {
+        let all = matches!(read_binding, Binding::Enforce);
+        let who = match (all, read_enforce.is_empty()) {
+            (true, _) => "enforced for every machine".to_string(),
+            (false, true) => "warn. A token reading another machine's mail is only logged".to_string(),
+            (false, false) => format!("enforced for {}; only logged for the others", read_enforce.join(", ")),
+        };
+        eprintln!("agent-msg-bus: read binding: {who}.");
+    }
 
     // A keys file that cannot be loaded ends the start, naming the address: a broker must not run
     // with an address it was told to protect quietly unprotected.

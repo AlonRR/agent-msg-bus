@@ -79,9 +79,35 @@ mail addressed to it, or subscribes to it.
 - **The key names must be exactly the machine names your clients use** (`"machine": ...` in each
   client's config). A key that differs locks that machine out of every write the day `enforce` goes
   on. Run `warn` first and watch for warnings.
-- Sending **to** another machine is never bound; that is what the bus is for. Reads are not bound
-  either: `peers`, `read`, `orphans` and `prune` work with any valid token, as before.
+- Sending **to** another machine is never bound; that is what the bus is for. Reading
+  another machine's mail has a limit of its own, below. Every valid token may list `peers`, as senders
+  use it to find addresses.
 - With `--insecure-no-auth` there are no tokens, so nothing is bound.
+
+### Each token reads its own machine's mail
+
+`--read-binding` is the same idea for reading, with its own switch: neither turns the other on. It
+covers `/messages` (`read`), `/orphans` (which shows whole messages) and `/prune` (which retires
+stale addresses).
+
+| Mode | What happens |
+|---|---|
+| `warn` (default) | Every read answers as before, and the reply says nothing. The broker logs a line `read binding, let through (warn) on /<route>` naming the machines. |
+| `enforce` | `read` of another machine's mailbox, or of a pattern in the machine part, is a `403`. `orphans` lists only mail to or from the token's machine, and `prune` retires only that machine's addresses; each leaves the rest out without saying so. |
+
+- **`--read-enforce <machine>`** enforces it for that machine's token whatever `--read-binding`
+  says, and may be given more than once. Use it for a token that is less trusted than the rest, such
+  as one used from outside your network, while the others are still only logged. A machine with no
+  token in `tokens.json` ends the start, so a mistyped name cannot leave that token unlimited. So
+  does `--insecure-no-auth`, where there is no token to limit.
+- **The limit is off until the broker's host sets it.** Updating the binary changes nothing but the
+  log: the flag goes on the `ExecStart` line the service really runs with, which is the drop-in's
+  when a drop-in repeats it (`systemctl cat agent-msg-bus` shows both).
+- **Before `--read-binding enforce`,** read the log for a while and look for the `read binding` lines:
+  each is a read that would stop working. An administrator who runs `orphans` or `prune` for every
+  machine needs to do it from each one.
+- **Not covered:** `/timers` answers any valid token with another machine's held messages, bodies
+  included. `/pending` and `/status` follow `--token-binding`.
 
 ### Draining a gone session's mail (`--drain-after`)
 

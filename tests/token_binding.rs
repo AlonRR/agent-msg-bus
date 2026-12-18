@@ -7,8 +7,8 @@
 //!
 //! In `warn` mode, the default, nothing is refused: the request does what it always did, and the
 //! reply carries `binding_warning` so the sender sees it. In `enforce` mode it is a 403 naming both
-//! machines, and nothing happens. Reads stay unbound: a machine may read any mailbox, as before. The
-//! one exception is the pending routes, which list a whole machine's waiting mail: asking for another
+//! machines, and nothing happens. Reads of mail have a limit of their own (`--read-binding`,
+//! tests/read_binding.rs), which this one does not switch on. The exception is the pending routes, which list a whole machine's waiting mail: asking for another
 //! machine's follows the binding (D27 (b), 15 Nov 2026).
 
 mod common;

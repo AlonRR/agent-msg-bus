@@ -175,6 +175,49 @@ fn bind(
     }
 }
 
+/// The read limit for a request that reads `addr`'s mail (`serve --read-binding`,
+/// `--read-enforce`). `Err(why)`: refuse it with `forbidden(&why)`, before anything happened. In
+/// warn mode the broker's log is the only record: it is for the operator deciding whether to
+/// enforce, and the reader has done nothing to fix.
+fn bind_read(st: &AppState, bearer: Option<&str>, route: &str, addr: &str) -> Result<(), String> {
+    let Some(why) = st.auth.mismatch(bearer, addr) else { return Ok(()) };
+    match st.auth.read_binding(bearer) {
+        Binding::Warn => {
+            eprintln!("agent-msg-bus: read binding, let through (warn) on /{route}: {why}");
+            Ok(())
+        }
+        Binding::Enforce => {
+            eprintln!("agent-msg-bus: read binding, refused on /{route}: {why}");
+            Err(why)
+        }
+    }
+}
+
+/// The same limit for a route that works on many addresses at once: leave out what is not the
+/// token's own machine's, or in warn mode leave it in and log how much that would have been.
+fn keep_own<T>(
+    st: &AppState,
+    bearer: Option<&str>,
+    route: &str,
+    items: &mut Vec<T>,
+    own: impl Fn(&T) -> bool,
+) {
+    match st.auth.read_binding(bearer) {
+        Binding::Enforce => items.retain(own),
+        Binding::Warn => {
+            let others = items.iter().filter(|i| !own(i)).count();
+            if others > 0 {
+                let mine = bearer.and_then(|t| st.auth.machine_for(t)).unwrap_or_default();
+                eprintln!(
+                    "agent-msg-bus: read binding, let through (warn) on /{route}: {others} of {} \
+                     entries belong to machines other than '{mine}', whose token this is",
+                    items.len()
+                );
+            }
+        }
+    }
+}
+
 fn forbidden(why: &str) -> Response {
     (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": why}))).into_response()
 }
@@ -776,7 +819,7 @@ async fn set_timer(
     }
 }
 
-/// Timers an address set, or that are held for it. A read, unbound like `/messages`.
+/// Timers an address set, or that are held for it. A read that neither binding covers.
 async fn timers(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1084,13 +1127,18 @@ async fn messages(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if !st.auth.check(token_from(&headers, &q).as_deref()) {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
         return unauthorized();
     }
     let Some(addr) = q.get("addr") else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "addr is required"})))
             .into_response();
     };
+    // Before `note_activity`: a read that is refused must not hold off the mailbox's drain.
+    if let Err(why) = bind_read(&st, bearer.as_deref(), "messages", addr) {
+        return forbidden(&why);
+    }
     // Refused here for the same reason a bad cursor is refused before `ack`: `since` is compared as
     // text against ids, so a wrong shape does not narrow the read — it matches every row and returns
     // the whole history looking like a filtered one. Answered as the client error it is, not as a
@@ -1331,11 +1379,23 @@ async fn orphans(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if !st.auth.check(token_from(&headers, &q).as_deref()) {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
         return unauthorized();
     }
     let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(50);
-    match st.store.lock().unwrap().orphaned_messages(limit) {
+    // The sender's machine counts as well as the recipient's: an orphan is usually a mistyped
+    // recipient, and the one who can fix that is the sender.
+    let own = |m: &Message| {
+        [&m.to, &m.from].iter().any(|a| st.auth.mismatch(bearer.as_deref(), a).is_none())
+    };
+    // Left out before the limit counts, or a limited reader is shown fewer than there are.
+    let limited = st.auth.read_binding(bearer.as_deref()) == Binding::Enforce;
+    let found = st.store.lock().unwrap().orphaned_messages_where(limit, |m| !limited || own(m));
+    match found.map(|mut v| {
+        keep_own(&st, bearer.as_deref(), "orphans", &mut v, own);
+        v
+    }) {
         Ok(v) => Json(serde_json::json!({"orphans": v})).into_response(),
         Err(e) => server_error(e),
     }
@@ -1415,7 +1475,8 @@ async fn prune(
     Query(q): Query<HashMap<String, String>>,
     Json(b): Json<PruneBody>,
 ) -> Response {
-    if !st.auth.check(token_from(&headers, &q).as_deref()) {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
         return unauthorized();
     }
     let cutoff = time::OffsetDateTime::now_utc() - time::Duration::days(b.older_than_days);
@@ -1460,6 +1521,9 @@ async fn prune(
         .collect();
     targets.sort();
     targets.dedup();
+    keep_own(&st, bearer.as_deref(), "prune", &mut targets, |a| {
+        st.auth.mismatch(bearer.as_deref(), a).is_none()
+    });
 
     if b.dry_run {
         return Json(serde_json::json!({
