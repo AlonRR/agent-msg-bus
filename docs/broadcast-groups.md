@@ -73,6 +73,8 @@ approval is the same command as for groups.
 - Outside the list: 403, nothing stored. It holds on every route that can carry a message: `/send`, `/replace` and `/timer`. A
   timer is checked again when it comes due, so one set before an entry was removed is not delivered.
 - `/peers` with a limited token shows only its own machine's addresses and the recipients on its lists.
+- `GET /list?addr=<sender>` answers one sender's list, for a token of that sender's machine only:
+  `{"addr": ..., "limited": true, "entries": [...]}`. `limited` is false where the machine is not limited.
 - An environment asks only for itself. At most 5 requests wait per sender, so it cannot flood the owner.
 
 ## One table of requests for both

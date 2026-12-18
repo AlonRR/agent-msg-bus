@@ -125,6 +125,7 @@ pub fn app(state: AppState) -> Router {
         .route("/timers", get(timers))
         .route("/timer/cancel", post(cancel_timer))
         .route("/list/request", post(list_request))
+        .route("/list", get(sender_list))
         .with_state(state)
 }
 
@@ -2207,6 +2208,39 @@ async fn list_request(
         "list": b.list, "action": b.action, "entry": b.entry,
     }))
     .into_response()
+}
+
+/// `GET /list?addr=<sender>`: the recipients one sender may send to, and whether its machine is limited
+/// at all (`limited: false`: an empty list there does not mean "nobody"). Only for the token's own
+/// machine, in every binding mode: the route is new, so no older client needs the warning mode.
+async fn sender_list(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let bearer = token_from(&headers, &q);
+    if !st.auth.check(bearer.as_deref()) {
+        return unauthorized();
+    }
+    let addr = q.get("addr").map(String::as_str).unwrap_or_default();
+    let list = format!("send/{addr}");
+    if crate::store::list_kind(&list).is_err() {
+        return bad_request("addr must be one sender's address, such as machine-a/repo");
+    }
+    if let Some(why) = st.auth.mismatch(bearer.as_deref(), addr) {
+        return forbidden(&why);
+    }
+    let machine = addr.split('/').next().unwrap_or_default();
+    let entries = st.store.lock().unwrap().list_entries(&list);
+    match entries {
+        Ok(entries) => Json(serde_json::json!({
+            "addr": addr,
+            "limited": st.auth.is_send_limited_machine(machine),
+            "entries": entries,
+        }))
+        .into_response(),
+        Err(e) => server_error(e),
+    }
 }
 
 /// A refusal the caller can fix. Distinct from `server_error` so a deliberate "no" is never

@@ -166,3 +166,29 @@ fn a_sender_asks_only_for_itself_and_at_most_five_requests_wait() {
     let (_, out, _) = b.host(&["requests"]);
     assert_eq!(out.matches("waiting").count(), 5, "{out}");
 }
+
+/// The relay of a limited machine shows each sender what it may send to, so it needs one sender's
+/// list, not `/peers`, which has the recipients of all of them together.
+#[test]
+fn a_token_reads_the_list_of_one_sender_of_its_own_machine_only() {
+    let b = rig();
+    let empty = json!({"addr": ENV, "limited": true, "entries": []});
+    assert_eq!(b.get(TOKEN_C, &format!("/list?addr={ENV}")), (200, empty), "no list reads as an empty one");
+    add(&b, LIST, B);
+    add(&b, LIST, "group/home");
+    add(&b, "send/machine-c/env-2", A);
+    let want = json!({"addr": ENV, "limited": true, "entries": ["group/home", B]});
+    assert_eq!(b.get(TOKEN_C, &format!("/list?addr={ENV}")), (200, want), "seen at once, this sender's only");
+
+    // Another machine's sender is refused both ways, though this broker's binding is at warn.
+    assert_eq!(b.get(TOKEN_A, &format!("/list?addr={ENV}")).0, 403);
+    assert_eq!(b.get(TOKEN_C, &format!("/list?addr={A}")).0, 403);
+    assert_eq!(b.get("not-a-token", &format!("/list?addr={ENV}")).0, 401);
+
+    // A machine that is not limited says so: there an empty list does not mean "nobody".
+    let free = json!({"addr": A, "limited": false, "entries": []});
+    assert_eq!(b.get(TOKEN_A, &format!("/list?addr={A}")), (200, free));
+    for bad in ["/list", "/list?addr=", "/list?addr=machine-c/*", "/list?addr=machine-c"] {
+        assert_eq!(b.get(TOKEN_C, bad).0, 400, "{bad}");
+    }
+}
