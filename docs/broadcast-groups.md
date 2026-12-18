@@ -46,6 +46,14 @@ mailbox. The same request twice is one request. The broker then sends one messag
 - **(b) A page to tap,** served by the broker. Needs a sign-in of its own and a new way in to the broker.
 - **(c) Any home machine's token may approve** through the normal client. The least to set up, but a session could then approve its
   own request, and only a rule would stop it.
+- **(d) The command of (a), held by a confirmation prompt** (raised by the owner, 18 Dec 2026). The session that gets the notice
+  runs the approve command at once; a hook on that machine stops it and asks the owner, who allows or denies it where they are.
+  - The hook holds the approval, not the request: a cloud environment has no such hook, so its own request cannot be held there.
+  - The lock is still that no network route approves. The hook is the way the question is put: it does not see a command inside a
+    script sent on stdin, so a session that may log in to the host is trusted either way, as in (a).
+  - The hook cannot look a number up, so the command names the content: `group approve 12 --expect "<list> <action> <entry>"`.
+    The broker's host refuses it if request 12 says something else, so what the owner reads is what is approved.
+  - A denied or lost prompt changes nothing: the request stays `waiting` in the database.
 
 ## Who a sender may send to
 
