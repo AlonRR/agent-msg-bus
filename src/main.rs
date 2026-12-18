@@ -161,6 +161,12 @@ enum Cmd {
         /// you one message of kind `receipt`. Not with --at/--in.
         #[arg(long, conflicts_with_all = ["at", "in_"])]
         receipt: bool,
+        /// A key of your own for this send (1 to 200 characters), so it is safe to repeat: a second
+        /// send with the same --from, key and content prints the first one's id and stores nothing.
+        /// The same key with other content is refused. Fails on a broker without keys. Not with
+        /// --at/--in or --replaces.
+        #[arg(long, value_name = "KEY", conflicts_with_all = ["at", "in_", "replaces"])]
+        key: Option<String>,
     },
     /// Take back a message its recipient has not acked, so it is never delivered.
     ///
@@ -1685,7 +1691,7 @@ fn run_client(cli: &Cli) {
             .register(addr, session_id, machine, repo, cwd, *pid)
             .map(|_| println!("registered {addr}"))
             .map_err(Into::into),
-        Cmd::Send { from, to, kind, subject, body, body_file, reply_to, at, in_, replaces, receipt } => {
+        Cmd::Send { from, to, kind, subject, body, body_file, reply_to, at, in_, replaces, receipt, key } => {
             let resolved = read_body(body, body_file.as_deref());
             // Warn, never refuse: an unknown `--to` already only warns, three sessions are live on
             // this bus, and a send that starts rejecting mid-flight is a worse failure than the one
@@ -1717,7 +1723,7 @@ fn run_client(cli: &Cli) {
                         .map_err(Into::into),
                 );
             }
-            c.send_asking(from, to, kind, subject, &resolved, reply_to, *receipt)
+            c.send_asking(from, to, kind, subject, &resolved, reply_to, *receipt, key.as_deref())
                 .map(|id| {
                     // The id alone goes to stdout, so `ID=$(... send ...)` keeps working.
                     println!("{id}");

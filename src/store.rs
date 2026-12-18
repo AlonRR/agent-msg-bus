@@ -9,7 +9,7 @@
 //! messages: two processes appending to one file both seeking to the same end-of-file offset, each
 //! reporting success, one silently overwriting the other.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -203,6 +203,17 @@ pub struct Timer {
     pub subject: String,
     pub body: String,
     pub reply_to: String,
+}
+
+/// What a send with a repeat key came to (`Store::send_keyed`). Each carries a message id.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyedSend {
+    /// Stored now, under this id.
+    Stored(String),
+    /// Sent before with this key and the same content; nothing was stored.
+    Repeat(String),
+    /// The key belongs to this message, whose content is different; nothing was stored.
+    Conflict(String),
 }
 
 #[derive(Debug, Clone)]
@@ -507,6 +518,9 @@ impl Store {
             ("original_id", "ALTER TABLE messages ADD COLUMN original_id TEXT;"),
             ("handled_by", "ALTER TABLE messages ADD COLUMN handled_by TEXT;"),
             ("handled_at", "ALTER TABLE messages ADD COLUMN handled_at TEXT;"),
+            // The sender's own key for this send (`send_keyed`), so a repeat is recognised. NULL on a
+            // message sent without one, and always on a drained copy.
+            ("send_key", "ALTER TABLE messages ADD COLUMN send_key TEXT;"),
         ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1")?
@@ -525,6 +539,7 @@ impl Store {
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_replaces ON messages(replaces) WHERE replaces IS NOT NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS messages_send_key ON messages(sender, send_key) WHERE send_key IS NOT NULL;
              CREATE INDEX IF NOT EXISTS messages_original ON messages(original_id) WHERE original_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS messages_drained_from ON messages(drained_from) WHERE drained_from IS NOT NULL;
              -- A session address that subscribed as a member of a repo mailbox, and so may drain into
@@ -972,6 +987,43 @@ impl Store {
     /// receipt request. Only the broker's route handlers call this with `Some`.
     pub fn send_signed(&self, m: &NewMessage, receipt: bool, signed_by: Option<&str>) -> Result<String> {
         self.insert(m, receipt, None, signed_by)
+    }
+
+    /// `send_signed`, with a key the sender chose for this one send. Keys are the sender's own: two
+    /// senders may use the same one.
+    ///
+    /// The first send with a key stores the message. A later one with the same content stores nothing
+    /// and is answered with the first one's id, whatever has become of that message since (acked,
+    /// withdrawn, replaced or drained), so a sender that does not know whether its send arrived can
+    /// send it again. The same key with other content is a conflict: one of the two sends is a
+    /// mistake, and only the sender can tell which. A key lives as long as its message's row.
+    pub fn send_keyed(
+        &self,
+        m: &NewMessage,
+        receipt: bool,
+        signed_by: Option<&str>,
+        key: &str,
+    ) -> Result<KeyedSend> {
+        let tx = self.write_tx()?;
+        let first: Option<(String, bool)> = self
+            .conn
+            .query_row(
+                "SELECT id, recipient = ?3 AND kind = ?4 AND subject = ?5 AND body = ?6 AND reply_to = ?7
+                          AND receipt = ?8
+                   FROM messages WHERE sender = ?1 AND send_key = ?2",
+                params![m.from, key, m.to, m.kind, m.subject, m.body, m.reply_to, receipt],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match first {
+            Some((id, true)) => return Ok(KeyedSend::Repeat(id)),
+            Some((id, false)) => return Ok(KeyedSend::Conflict(id)),
+            None => {}
+        }
+        let id = self.insert(m, receipt, None, signed_by)?;
+        self.conn.execute("UPDATE messages SET send_key = ?2 WHERE id = ?1", params![id, key])?;
+        tx.commit()?;
+        Ok(KeyedSend::Stored(id))
     }
 
     /// `send`, asking for a receipt: when the recipient's ack first passes this message the broker

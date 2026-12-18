@@ -31,6 +31,16 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Added
+
+- **A repeat key on sends: `send --key`, the field `key` on `/send`.** A sender whose answer was lost
+  can send again with the same key: the broker answers with the first message's id and stores,
+  pushes and receipts nothing new. The same key with different content is refused (409). The reply
+  says `"key": true` when the key was honoured, and the client fails without it, because an older
+  broker ignores the field. A signed send with a key is signed over a version 2 encoding that
+  covers it; every other signature is unchanged. Sends without a key behave as before. The database
+  gains one nullable column, which an older build ignores.
+
 ## [0.5.3] — 2026-12-17
 
 ### Fixed

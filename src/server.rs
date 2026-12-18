@@ -5,7 +5,7 @@
 //! can sit in front of NATS instead and no client changes.
 
 use crate::hub::{Auth, Binding, Hub, Push};
-use crate::store::{Message, NewMessage, Refusal, Registration, Store};
+use crate::store::{KeyedSend, Message, NewMessage, Refusal, Registration, Store};
 use axum::extract::ws::{CloseCode, CloseFrame, Message as Ws, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -290,12 +290,32 @@ pub struct SendBody {
     /// sender one message of kind `receipt`. A broker that predates it ignores the field.
     #[serde(default)]
     pub receipt: bool,
+    /// A key the sender chose for this send, so it can repeat it after a lost answer without the
+    /// message being stored twice (`Store::send_keyed`). A broker that predates it ignores the
+    /// field, which a client sees by the reply's missing `key: true`.
+    #[serde(default)]
+    pub key: Option<String>,
     /// Signed senders: the hex Ed25519 signature over this request, and the Unix time (seconds) it
     /// was made at. Both or neither. See `crate::sign` and docs/usage.md.
     #[serde(default)]
     pub sig: Option<String>,
     #[serde(default)]
     pub signed_at: Option<i64>,
+}
+
+/// The longest repeat key, in characters.
+const SEND_KEY_MAX: usize = 200;
+
+/// Why `key` cannot be a repeat key, or `None` if it can. An empty one is refused rather than read
+/// as "no key": the sender asked for a guard it would not get.
+fn send_key_refusal(key: &str) -> Option<String> {
+    let n = key.chars().count();
+    if n == 0 || n > SEND_KEY_MAX {
+        return Some(format!("`key` must be 1 to {SEND_KEY_MAX} characters; this one has {n}"));
+    }
+    key.chars()
+        .any(char::is_control)
+        .then(|| "`key` must not contain control characters, such as a line break or a tab".into())
 }
 
 fn default_kind() -> String {
@@ -402,6 +422,9 @@ async fn send(
     if let Some(refused) = forged_receipt(&b.from, &b.kind) {
         return refused;
     }
+    if let Some(why) = b.key.as_deref().and_then(send_key_refusal) {
+        return bad_request(&why);
+    }
     // The sender only. Sending TO another machine is what a bus is for.
     let warning = match bind(&st, bearer.as_deref(), "send", &[&b.from]) {
         Ok(w) => w,
@@ -418,6 +441,7 @@ async fn send(
             body: &b.body,
             reply_to: &b.reply_to,
             receipt: b.receipt,
+            key: b.key.as_deref().unwrap_or_default(),
             ..Default::default()
         },
         b.sig.as_deref(),
@@ -435,12 +459,34 @@ async fn send(
         reply_to: b.reply_to,
     };
 
+    // Only now, past the binding and the signature: what a key was used for is its sender's to know.
+    //
     // Store first, then push. If the process died between the two, the message is still on disk and
     // replays on the recipient's next connect. Pushing first would risk the opposite: a delivery
     // that no longer exists anywhere if the write then failed.
     let stored = {
         let store = st.store.lock().unwrap();
-        let sent = store.send_signed(&nm, b.receipt, signed_by.as_deref());
+        let sent = match b.key.as_deref() {
+            None => store.send_signed(&nm, b.receipt, signed_by.as_deref()),
+            Some(key) => match store.send_keyed(&nm, b.receipt, signed_by.as_deref(), key) {
+                Ok(KeyedSend::Stored(id)) => Ok(id),
+                Ok(KeyedSend::Repeat(id)) => {
+                    let known = store.recipient_is_known(&nm.to).unwrap_or(true);
+                    return reply(repeat_report(&nm, &id, b.receipt, known), warning);
+                }
+                Ok(KeyedSend::Conflict(id)) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": format!(
+                            "this key was already used for message {id}, whose content is different; \
+                             nothing was stored. Use a new key for a new message"
+                        ), "id": id})),
+                    )
+                        .into_response()
+                }
+                Err(e) => Err(e),
+            },
+        };
         match sent {
             Ok(id) => match store.by_id(&id) {
                 Ok(Some(m)) => m,
@@ -456,7 +502,30 @@ async fn send(
         // the field, and a receipt that never comes looks like a recipient that never acked.
         report["receipt"] = serde_json::Value::Bool(true);
     }
+    if b.key.is_some() {
+        // Said back for the same reason: without it the sender believes in a guard it does not have.
+        report["key"] = serde_json::Value::Bool(true);
+    }
     reply(report, warning)
+}
+
+/// The answer to a repeated send: the shape `delivery_report` gives, about the message already
+/// stored, with nothing pushed. `receipt` is true when the first send asked for one, which the
+/// repeat had to match.
+fn repeat_report(m: &NewMessage, id: &str, receipt: bool, known: bool) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "id": id,
+        "pushed_to": 0,
+        "self_addressed": crate::store::addr_matches(&m.to, &m.from),
+        "recipient_known": known,
+        "note": format!("a repeat of message {id}, sent before with this key: nothing new was stored or sent"),
+        "key": true,
+        "repeat": true,
+    });
+    if receipt {
+        v["receipt"] = true.into();
+    }
+    v
 }
 
 fn delivery_report(st: &AppState, stored: &Message) -> serde_json::Value {

@@ -272,11 +272,15 @@ impl Client {
         body: &str,
         reply_to: &str,
     ) -> Result<String, ClientError> {
-        self.send_asking(from, to, kind, subject, body, reply_to, false)
+        self.send_asking(from, to, kind, subject, body, reply_to, false, None)
     }
 
     /// `send`, optionally asking for a delivery receipt. A broker that predates receipts ignores the
     /// request, and says nothing; its reply lacks `receipt: true`, which is how that is caught here.
+    ///
+    /// With `key`, a send repeated with the same key and content returns the first one's id and
+    /// stores nothing. A broker that predates keys is caught the same way, but is an error: a caller
+    /// that resends on the strength of the key would store a duplicate each time.
     #[allow(clippy::too_many_arguments)]
     pub fn send_asking(
         &self,
@@ -287,6 +291,7 @@ impl Client {
         body: &str,
         reply_to: &str,
         receipt: bool,
+        key: Option<&str>,
     ) -> Result<String, ClientError> {
         let mut msg = serde_json::json!({
             "from": from, "to": to, "kind": kind,
@@ -294,6 +299,9 @@ impl Client {
         });
         if receipt {
             msg["receipt"] = true.into();
+        }
+        if let Some(key) = key {
+            msg["key"] = key.into();
         }
         let msg = self.signed(
             msg,
@@ -306,10 +314,18 @@ impl Client {
                 body,
                 reply_to,
                 receipt,
+                key: key.unwrap_or_default(),
                 ..Default::default()
             },
         );
         let v = self.post("/send", msg)?;
+        if key.is_some() && v.get("key").and_then(|x| x.as_bool()) != Some(true) {
+            return Err(ClientError::Http(format!(
+                "this broker does not support --key, so the message may have been stored without its \
+                 key (id {}): sending it again would store a second copy",
+                v.get("id").and_then(|x| x.as_str()).unwrap_or("not given")
+            )));
+        }
         if receipt && v.get("receipt").and_then(|x| x.as_bool()) != Some(true) {
             eprintln!("agent-msg-bus: this broker does not send receipts: none will arrive for this message");
         }

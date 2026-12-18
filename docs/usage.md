@@ -608,6 +608,7 @@ agent-msg-bus withdraw <id> --from <me>                       # take it back
 agent-msg-bus send --from <me> --to <them> --subject "..." --replaces <id>   # swap it for a new one
 agent-msg-bus status <id> --from <me> [--json]                # unread | acked | withdrawn | replaced
 agent-msg-bus send --from <me> --to <them> --subject "..." --receipt         # ask for a receipt
+agent-msg-bus send --from <me> --to <them> --subject "..." --key <key>       # safe to send again
 ```
 
 - **`withdraw`** is allowed only for the address that sent the message, and the token binding covers
@@ -636,6 +637,22 @@ agent-msg-bus send --from <me> --to <them> --subject "..." --receipt         # a
   across several flagged messages makes one receipt each; a withdrawn message never gets one.
   Receipts are ordinary mail, so ack them like the rest. `receipt` is not among the inbox mod's
   default wake kinds. A broker that predates receipts ignores the flag; the client says so.
+- **`send --key <key>`** makes a send safe to repeat when its answer was lost. The key is yours: 1 to
+  200 characters, no control characters (400 otherwise), and it counts only together with `--from`,
+  so two senders may use the same one. Pick one per message and keep it for the retries.
+  - A second send with the same key and the same content (`to`, `kind`, `subject`, `body`,
+    `reply_to` and whether a receipt was asked for) stores nothing, is pushed to nobody and prints
+    the first message's id. That holds whatever became of the first: acked, withdrawn, replaced or
+    drained. If the broker died after storing the first and before pushing it, the repeat does not
+    push it either; the recipient gets it on its next connect or read.
+  - The same key with different content is a 409 naming the first message, and nothing is stored.
+  - A key lasts as long as its message, which the broker does not expire. Deleting the message
+    (`orphans --delete <id>`) frees the key.
+  - On the wire it is the JSON field `key` on `/send`. The reply carries `"key": true` whenever the
+    key was honoured, and `"repeat": true` as well for a repeat. An older broker ignores the field
+    and stores a copy each time, so **a reply without `"key": true` means there is no protection**:
+    the client then fails, and says the message may have been stored without its key.
+  - It does not combine with `--at`, `--in` or `--replaces`.
 - **Needs a broker with these routes** (`/withdraw`, `/replace`, `/status`). An older broker answers
   404 on them and the client says so. Old clients are unaffected: a withdrawn message is hidden on
   the broker, and the new JSON fields appear only on messages that have them.
@@ -682,6 +699,12 @@ agent-msg-bus --sign-key <private key file> send --from <keyed address> --to <th
   10. a timer's `at`, exactly as sent
   11. a timer's `in_secs`, in decimal
   12. `signed_at`, in decimal
+
+  A `/send` that carries a repeat key (`key`) uses **version 2** instead: the prefix says `v2`, and
+  the key is a value of its own between 11 and 12, so there are thirteen. A version 1 signature on
+  a request with a key is refused, and so is a version 2 one on a request without. A retry is signed
+  afresh, as every request is. `signed_at` is in whole seconds, so a signed retry within the same
+  second as the first send is the same signature, and is refused as already used: wait a second.
 
   A value a route does not have is the empty string (length 0). The values are the ones in the
   request after defaults: a `/send` with no `kind` field is signed as kind `fyi`; the client always

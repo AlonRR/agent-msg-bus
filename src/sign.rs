@@ -21,6 +21,11 @@ pub const WINDOW_SECS: i64 = 120;
 /// for some other use of the same key. Bump the `v1` if the encoding ever changes.
 const DOMAIN: &[u8] = b"agent-msg-bus signed request v1\0";
 
+/// The encoding of a request that carries a repeat key (`Fields::key`). A version of its own, so a
+/// signature that does not cover the key never verifies for a request that has one, and every
+/// request without a key is encoded exactly as it was before keys existed.
+const DOMAIN_KEYED: &[u8] = b"agent-msg-bus signed request v2\0";
+
 /// What a signature covers. A request's route is part of it, so a signature for `send` cannot be
 /// replayed as a `timer` or a `withdraw`. A field that does not apply to a route is the empty
 /// string.
@@ -42,16 +47,23 @@ pub struct Fields<'a> {
     pub at: &'a str,
     /// A timer's `in_secs`, in decimal, or empty.
     pub in_secs: &'a str,
+    /// A send's repeat key, or empty when it has none (a key is never empty). It decides the
+    /// version of the encoding; see [`canonical`].
+    pub key: &'a str,
 }
 
 /// The bytes that are signed: [`DOMAIN`], then each of these in order as a 4-byte big-endian
 /// length and that many UTF-8 bytes: route, from, to, kind, subject, body, reply_to, receipt (`1`
 /// or `0`), target, at, in_secs, signed_at (Unix seconds in decimal). Length-prefixed, so no value
 /// can run into the next one.
+///
+/// With a repeat key it is version 2: the same list with the key between in_secs and signed_at,
+/// after a prefix that says `v2`.
 pub fn canonical(f: &Fields, signed_at: i64) -> Vec<u8> {
-    let mut out = DOMAIN.to_vec();
+    let keyed = !f.key.is_empty();
+    let mut out = if keyed { DOMAIN_KEYED } else { DOMAIN }.to_vec();
     let signed_at = signed_at.to_string();
-    for part in [
+    let mut parts = vec![
         f.route,
         f.from,
         f.to,
@@ -63,8 +75,12 @@ pub fn canonical(f: &Fields, signed_at: i64) -> Vec<u8> {
         f.target,
         f.at,
         f.in_secs,
-        &signed_at,
-    ] {
+    ];
+    if keyed {
+        parts.push(f.key);
+    }
+    parts.push(&signed_at);
+    for part in parts {
         out.extend_from_slice(&(part.len() as u32).to_be_bytes());
         out.extend_from_slice(part.as_bytes());
     }
@@ -250,6 +266,17 @@ mod tests {
             want.extend_from_slice(part.as_bytes());
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_repeat_key_makes_it_version_2_with_the_key_before_the_time() {
+        let f = Fields { route: "send", from: "a", to: "bc", key: "k1", ..Default::default() };
+        let mut want = b"agent-msg-bus signed request v2\0".to_vec();
+        for part in ["send", "a", "bc", "", "", "", "", "0", "", "", "", "k1", "1234"] {
+            want.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            want.extend_from_slice(part.as_bytes());
+        }
+        assert_eq!(canonical(&f, 1234), want);
     }
 
     #[test]
