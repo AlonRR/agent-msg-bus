@@ -1,4 +1,4 @@
-# Broadcast groups: design
+# Broadcast groups and send lists: design
 
 Status, 18 Dec 2026: proposed, nothing built. Statements about today's broker were read in the source unless marked.
 
@@ -47,11 +47,28 @@ mailbox. The same request twice is one request. The broker then sends one messag
 - **(c) Any home machine's token may approve** through the normal client. The least to set up, but a session could then approve its
   own request, and only a rule would stop it.
 
-## Serving another list
+## Who a sender may send to
+
+Chosen by the owner, 18 Dec 2026, in the cloud relay's repo (relayed): the broker holds, for each cloud environment, a list of the
+mailboxes it may send to, and an environment can ask for another, approved in the same way as a group join. Not built; its
+own approval here is separate from that of groups.
+
+- **The limit is switched on for a machine** (`serve --limit-sends <machine>`, repeatable; a machine with no token ends the
+  start). The lists belong to its sender addresses, for example `cloud/env-1`.
+- **A sender on a limited machine with no list may send to nobody.** One token may send under any name of its machine, so
+  "no list means no limit" would let a made-up name send anywhere.
+- Senders on every other machine are unaffected.
+- An entry is an exact address or a group. A wildcard recipient from a limited sender is refused.
+- Outside the list: 403, nothing stored. It holds on every route that can carry a message: `/send`, `/replace` and `/timer`. A
+  timer is checked again when it comes due, so one set before an entry was removed is not delivered.
+- `/peers` with a limited token shows only its own machine's addresses and the recipients on its lists.
+- An environment asks only for itself. At most 5 requests wait per sender, so it cannot flood the owner.
+
+## One table of requests for both
 
 A request is stored as: list name, action (`add` or `remove`), entry, who asked, the reason, state (`waiting`, `approved`,
-`refused`) and times. Groups are lists named `group/<name>`. A list of who a token may send to could use the same table,
-commands and notice later. That list is not decided and is not part of this work.
+`refused`) and times. A group is a list named `group/<name>`; a sender's recipients are a list named `send/<address>`. The
+commands, the notice and the answer are the same for both. The reason is the asker's own words and is shown as such.
 
 ## Compatibility
 
@@ -63,3 +80,7 @@ mail reaches nobody until the newer broker returns: `group/home` matches no mail
 Unknown and empty group refused; a member receives, a non-member does not; a late joiner does not get old mail; a leaver keeps
 what was sent; a wildcard does not reach a group; a request changes nothing; a request for another machine's mailbox is refused;
 approve and refuse each notify the requester; no HTTP route approves.
+
+For send lists: each of the three routes refuses a recipient outside the list and stores nothing; a limited machine's unlisted name
+reaches nobody; a wildcard is refused; a timer whose entry was removed is not delivered; other machines are unaffected; `/peers`
+shows a limited token only what it may reach.
