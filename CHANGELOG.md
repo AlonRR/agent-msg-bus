@@ -31,6 +31,10 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.5.4] — 2026-12-20
+
+Everything new here is off, or unused, until the broker is started with its flags or a client asks for it.
+
 ### Added
 
 - **Broadcast groups, send lists and their requests (docs/broadcast-groups.md).** `group/<name>` is
@@ -42,8 +46,9 @@ explicitly not part of it and can change in a patch.
   `serve --limit-sends <machine>` limits that machine's token to the recipients on its senders' lists
   (`send/<sender address>`): 403 and nothing stored on `/send`, `/replace` and `/timer`, a timer checked
   again when due, `peers` cut to what it may reach, and the token held to its own machine's addresses
-  and mail. Such a sender may still answer a
-  mailbox that wrote to it, by `reply_to`, 5 times per message and for 7 days. `GET /list?addr=<sender>` answers one sender's list to a token of its machine. `group request join|leave|add|remove` stores a request (`/list/request`, bound to the
+  and mail. Such a sender may still answer a mailbox that wrote to it, by `reply_to`, 5 times per
+  message and for 7 days. `GET /list?addr=<sender>` answers one sender's list to a token of its
+  machine. `group request join|leave|add|remove` stores a request (`/list/request`, bound to the
   token's machine); `serve --requests-to <address>` sends a notice for each new one.
   `group approve <id> --expect "<list> <action> <entry>"` and `group refuse <id>` decide it at the
   host only (no route approves), and the broker sends the asker the answer. The `--requests-to`
@@ -70,6 +75,7 @@ explicitly not part of it and can change in a patch.
 - **An aborted broker update now waits for the old broker to answer** (`scripts/swap-broker.sh`). It
   restarted the old build and reported `aborted` without looking, so a broker that did not come back was
   reported as serving; that is now `needs-person`, exit 2.
+- **A failed check in `scripts/test-swap-broker.sh` prints what the swap script last said.**
 
 ## [0.5.3] — 2026-12-17
 
