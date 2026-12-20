@@ -758,6 +758,7 @@ pub fn start_timers(st: AppState) -> tokio::task::JoinHandle<()> {
         loop {
             fire_timers(&st, time::OffsetDateTime::now_utc());
             send_answers(&st);
+            report_entries(&st);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
@@ -836,6 +837,57 @@ pub fn send_answers(st: &AppState) -> usize {
         }
     }
     sent
+}
+
+/// The most entries one report names; the rest are counted.
+const REPORT_LINES: usize = 50;
+
+/// Tells the `--requests-to` address of every entry that has appeared on a send list or a group, one
+/// message for all of them, however they got there (D109 (a)): an approval that skipped the owner's
+/// confirmation prompt is seen by someone. With no address nothing is sent or marked, so an address
+/// named later is told of what is there. Returns how many entries.
+pub fn report_entries(st: &AppState) -> usize {
+    let Some(to) = st.auth.requests_to() else { return 0 };
+    let notice = |new: &[crate::store::NewEntry]| entries_notice(to, new);
+    let stored = st.store.lock().unwrap().report_entries(to, &notice);
+    match stored {
+        Ok(Some((m, n))) => {
+            deliver(st, &m);
+            n
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            eprintln!("agent-msg-bus: could not report new list entries: {e}");
+            0
+        }
+    }
+}
+
+fn entries_notice(to: &str, new: &[crate::store::NewEntry]) -> NewMessage {
+    let mut body = String::from(
+        "These entries were added to a send list or a group. Check that the owner approved each one.\n\n",
+    );
+    for e in new.iter().take(REPORT_LINES) {
+        let how = match &e.request {
+            Some((id, asker)) => format!("approved request {id}, asked by {asker}"),
+            None => "added at the host, no request".into(),
+        };
+        body.push_str(&format!("- {} {} ({}): {how}\n", e.list, e.entry, e.added_at));
+    }
+    if new.len() > REPORT_LINES {
+        body.push_str(&format!("and {} more: `agent-msg-bus group list` shows every entry\n", new.len() - REPORT_LINES));
+    }
+    body.push_str(
+        "\nTo take one off, on the broker's host:\nagent-msg-bus group remove <list> <entry>\n",
+    );
+    NewMessage {
+        from: crate::store::REQUEST_FROM.into(),
+        to: to.into(),
+        kind: "request".into(),
+        subject: format!("list entries added: {}", new.len()),
+        body,
+        reply_to: String::new(),
+    }
 }
 
 /// The longest a timer can be set ahead. A guard against a mistyped year, not a policy.

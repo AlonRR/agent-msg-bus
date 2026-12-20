@@ -55,6 +55,10 @@ owner, who allows or denies it where they are.
   A denied or lost prompt changes nothing: the request stays `waiting`.
 - The answer to the asker is sent by the running broker, not the host command, which writes no message:
   the broker is the only writer of messages and the only process that can push to a live socket.
+- The prompt can be missed (a script copied to the host and run there, a direct database write), so the
+  running broker reports every entry that appears on a list to the `--requests-to` address (D109 (a),
+  20 Dec 2026), with the request that asked for it or `added at the host, no request`. That shows an
+  approval the owner never saw; it does not prevent one. Details: docs/operations.md.
 - Not chosen, in a line each: (a) the same command with no prompt; (b) a page served by the broker, which needs a
   sign-in and a new way in; (c) any home machine's token approves, so a session could approve its own request.
 

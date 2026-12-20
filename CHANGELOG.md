@@ -46,7 +46,9 @@ explicitly not part of it and can change in a patch.
   mailbox that wrote to it, by `reply_to`, 5 times per message and for 7 days. `GET /list?addr=<sender>` answers one sender's list to a token of its machine. `group request join|leave|add|remove` stores a request (`/list/request`, bound to the
   token's machine); `serve --requests-to <address>` sends a notice for each new one.
   `group approve <id> --expect "<list> <action> <entry>"` and `group refuse <id>` decide it at the
-  host only (no route approves), and the broker sends the asker the answer. The database gains two
+  host only (no route approves), and the broker sends the asker the answer. The `--requests-to`
+  address is also told once of every entry that appears on a group or send list, with the request that
+  asked for it or that none did, so an approval the owner never saw is noticed. The database gains three
   tables and one nullable column; an older broker opens it and stores group mail for nobody.
 - **A repeat key on sends: `send --key`, the field `key` on `/send`.** A sender whose answer was lost
   can send again with the same key: the broker answers with the first message's id and stores,

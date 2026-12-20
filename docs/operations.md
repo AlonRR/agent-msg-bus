@@ -148,7 +148,18 @@ agent-msg-bus group refuse <id>
   and marks the request approved in one transaction. A request no longer waiting, or an unknown id,
   fails. `group refuse` only marks it. The running broker sends the asker the answer within a second
   (the host command writes no message, as the broker is the only writer of messages).
-- **Rolling back:** the database gains two tables and a nullable column, so an older broker opens it.
+- **Every new entry is reported.** With `--requests-to`, the broker looks once a second for entries it
+  has not reported, on groups and send lists alike, and sends that address one message (kind `request`,
+  from `broker/request`) naming them: the list, the entry, when it was added, and `approved request <id>,
+  asked by <asker>` or `added at the host, no request`. So an approval that skipped the confirmation
+  prompt, a `group add` run while the broker was down, and a row written straight into the database are
+  all seen. At most 50 are named and the rest counted.
+  - Each entry is reported once, across restarts; one removed and added again is reported again. The first
+    start with the flag reports every entry already there.
+  - Not reported: a removal, approving an entry that is there already, and an entry added and removed
+    again before the broker looked. The report comes after the change and prevents nothing. It is no
+    defence against someone who can write the database, who can also mark an entry reported.
+- **Rolling back:** the database gains three tables and a nullable column, so an older broker opens it.
   It stores mail to `group/home` for nobody, lists it as an orphan, and `orphans --delete` can remove it.
 
 ### Draining a gone session's mail (`--drain-after`)

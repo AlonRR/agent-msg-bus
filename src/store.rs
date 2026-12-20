@@ -436,6 +436,44 @@ impl ListRequest {
     }
 }
 
+/// One entry on a list that the operator has not been told of. Every text is safe to put in a line:
+/// see `plain_name`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewEntry {
+    pub list: String,
+    pub entry: String,
+    pub added_at: String,
+    /// The approved request that added it, and who asked. `None`: added at the host, with no request.
+    pub request: Option<(i64, String)>,
+}
+
+/// The most characters of a stored name that a report shows.
+const NAME_SHOWN: usize = 200;
+
+/// A stored name as one word that cannot be read as anything else. The host commands check a name,
+/// but a row written straight into the database was checked by nobody: everything but printable
+/// ASCII, spaces included, is shown as an escape, and a long name is cut and says so.
+fn plain_name(v: rusqlite::types::ValueRef) -> String {
+    use rusqlite::types::ValueRef;
+    let s = match v {
+        ValueRef::Text(b) | ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        other => format!("{other:?}"),
+    };
+    let mut out = String::new();
+    for (n, c) in s.chars().enumerate() {
+        if n == NAME_SHOWN {
+            out.push_str("...(cut)");
+            break;
+        }
+        if c.is_ascii_graphic() && c != '\\' {
+            out.push(c);
+        } else {
+            out.extend(c.escape_unicode());
+        }
+    }
+    out
+}
+
 /// What storing a request came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RequestOutcome {
@@ -786,6 +824,14 @@ impl Store {
                created_at TEXT NOT NULL,
                decided_at TEXT,
                answered_at TEXT
+             );
+             -- Entries the operator has been told of. `added_at` is part of the key, so an entry taken
+             -- off and put back is told again.
+             CREATE TABLE IF NOT EXISTS list_reported(
+               list TEXT NOT NULL,
+               entry TEXT NOT NULL,
+               added_at TEXT NOT NULL,
+               PRIMARY KEY(list, entry, added_at)
              );",
         )?;
         Ok(Store { conn })
@@ -2722,6 +2768,67 @@ impl Store {
         )?;
         tx.commit()?;
         self.by_id(&id)
+    }
+
+    /// Tell the operator at `to` of every list entry not told of yet, in the one message `notice`
+    /// makes of them, and mark them told, in one transaction: a broker that stops halfway neither
+    /// loses the report nor sends it twice. It compares tables, so it finds an entry however it got
+    /// there. `None`: nothing new.
+    pub fn report_entries(
+        &self,
+        to: &str,
+        notice: &dyn Fn(&[NewEntry]) -> NewMessage,
+    ) -> Result<Option<(Message, usize)>> {
+        const UNTOLD: &str = "FROM list_entries e WHERE NOT EXISTS (SELECT 1 FROM list_reported r
+              WHERE r.list = e.list AND r.entry = e.entry AND r.added_at = e.added_at)";
+        // Asked every second and almost always empty, so it takes no write lock to find that out.
+        let any: bool = self.conn.query_row(&format!("SELECT EXISTS (SELECT 1 {UNTOLD})"), [], |r| r.get(0))?;
+        if !any {
+            return Ok(None);
+        }
+        let tx = self.write_tx()?;
+        // `approve_request` writes one time as both `added_at` and `decided_at`, so an approval of an
+        // entry that was there already is not credited with it.
+        let rows: Vec<(i64, NewEntry)> = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT u.rowid, u.list, u.entry, u.added_at, q.id, q.asker
+                   FROM (SELECT e.rowid, e.list, e.entry, e.added_at {UNTOLD}) u
+                   LEFT JOIN list_requests q ON q.id = (SELECT MIN(id) FROM list_requests
+                         WHERE state = 'approved' AND action = 'add' AND list = u.list
+                           AND entry = u.entry AND decided_at = u.added_at)
+                  ORDER BY u.added_at, u.rowid"
+            ))?;
+            let rows = stmt.query_map([], |r| {
+                let id: Option<i64> = r.get(4)?;
+                Ok((
+                    r.get(0)?,
+                    NewEntry {
+                        list: plain_name(r.get_ref(1)?),
+                        entry: plain_name(r.get_ref(2)?),
+                        added_at: plain_name(r.get_ref(3)?),
+                        request: id.map(|id| Ok::<_, rusqlite::Error>((id, plain_name(r.get_ref(5)?)))).transpose()?,
+                    },
+                ))
+            })?;
+            rows.collect::<Result<_>>()?
+        };
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        for (rowid, _) in &rows {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO list_reported(list, entry, added_at)
+                 SELECT list, entry, added_at FROM list_entries WHERE rowid = ?1",
+                params![rowid],
+            )?;
+        }
+        let entries: Vec<NewEntry> = rows.into_iter().map(|(_, e)| e).collect();
+        // A mailbox nothing has registered yet starts reading at the newest message when it does, so
+        // it is made first or the report would be skipped. An entry is told of once only.
+        self.ensure_registered(to, to.split('/').next().unwrap_or_default())?;
+        let id = self.insert(&notice(&entries), false, None, None)?;
+        tx.commit()?;
+        Ok(self.by_id(&id)?.map(|m| (m, entries.len())))
     }
 
     /// Store a notice to the operator of a new request. No transaction of its own: a notice is one
