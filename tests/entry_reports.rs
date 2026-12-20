@@ -206,6 +206,25 @@ fn a_long_list_is_cut_and_says_how_many_more_and_a_long_name_is_cut() {
     assert!(got[0].body.len() < 40_000, "{} bytes", got[0].body.len());
 }
 
+/// The notice of a new request waits for an address no session has registered yet, like the report:
+/// registering later does not skip it.
+#[test]
+fn a_new_requests_notice_waits_for_an_address_registered_later() {
+    let d = dir();
+    let st = state(&d, Some(OWNER));
+    let notice = agent_msg_bus::store::NewMessage {
+        from: agent_msg_bus::store::REQUEST_FROM.into(),
+        to: OWNER.into(),
+        kind: "request".into(),
+        subject: "request 1".into(),
+        body: "a request waits".into(),
+        reply_to: String::new(),
+    };
+    assert!(st.store.lock().unwrap().store_notice(&notice).unwrap().is_some());
+    st.store.lock().unwrap().ensure_registered(OWNER, "machine-a").unwrap();
+    assert_eq!(mail(&st, OWNER).len(), 1, "registering after the notice skipped it");
+}
+
 /// The address may be one no session has registered yet, and a limited machine's: the report waits
 /// there, and registering later does not skip it.
 #[test]

@@ -2831,10 +2831,11 @@ impl Store {
         Ok(self.by_id(&id)?.map(|m| (m, entries.len())))
     }
 
-    /// Store a notice to the operator of a new request. No transaction of its own: a notice is one
-    /// insert.
+    /// Store a notice to the operator of a new request. Its mailbox is made first, as for
+    /// `report_entries`, or a session that registers it later would start past the notice.
     pub fn store_notice(&self, notice: &NewMessage) -> Result<Option<Message>> {
         let tx = self.write_tx()?;
+        self.ensure_registered(&notice.to, notice.to.split('/').next().unwrap_or_default())?;
         let id = self.insert(notice, false, None, None)?;
         tx.commit()?;
         self.by_id(&id)
