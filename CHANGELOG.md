@@ -31,6 +31,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.5.5] — 2026-12-21
+
 ### Fixed
 
 - **A message sent while a socket was connecting could arrive twice.** `/sub` claims the address
