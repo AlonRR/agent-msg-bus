@@ -31,6 +31,13 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A message sent while a socket was connecting could arrive twice.** `/sub` claims the address
+  before the upgrade, and the socket read its backlog after it, so mail sent in between was both
+  replayed and pushed live. The socket now remembers the ids it replayed and skips the live copy.
+  A message that was not in the backlog is still pushed.
+
 ## [0.5.4] — 2026-12-20
 
 Everything new here is off, or unused, until the broker is started with its flags or a client asks for it.

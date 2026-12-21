@@ -2448,6 +2448,13 @@ async fn sub(
     ws.on_upgrade(move |socket| drive(socket, st, addr, member_of, conn_id, rx))
 }
 
+/// Test seam, not part of the API: when a test sets it, `drive` waits for a permit before it reads
+/// the backlog, which holds open the window between the hub claim (the socket is already pushed
+/// live mail) and the replay. Unset in every other case. Process-wide, so only a test binary that
+/// runs nothing else concurrently may set it.
+#[doc(hidden)]
+pub static SUB_REPLAY_GATE: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>> = std::sync::Mutex::new(None);
+
 /// One socket's lifetime: replay whatever is unacked, then stream new messages, pinging so an idle
 /// connection is not mistaken for a dead one.
 ///
@@ -2463,6 +2470,15 @@ async fn drive(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
 ) {
     let (mut tx, mut incoming) = socket.split();
+
+    // Test seam for the window between the claim in `sub` and the backlog read below; see
+    // `SUB_REPLAY_GATE`. Nothing waits when it is unset.
+    let gate = SUB_REPLAY_GATE.lock().unwrap().clone();
+    if let Some(gate) = gate {
+        if let Ok(permit) = gate.acquire().await {
+            permit.forget();
+        }
+    }
 
     // Replay first. These are messages the recipient has not acked - either it was offline when
     // they were sent, or it received them and died before acking. At-least-once: a duplicate is
@@ -2482,6 +2498,10 @@ async fn drive(
             backlog.extend(more.into_iter().filter(|m| seen.insert(m.id.clone())).map(|m| (m, repo)));
         }
     }
+    // The claim in `sub` came before this read, so mail sent in between is in `rx` as well as in
+    // the backlog. What the replay sends is remembered, and a live push of the same id is skipped
+    // once. A message that was not in the backlog is never in the set, so none is dropped.
+    let mut replayed: std::collections::HashSet<String> = backlog.iter().map(|(m, _)| m.id.clone()).collect();
     let named = |mailbox: &str| member_of.is_some().then(|| mailbox.to_string());
     for (m, mailbox) in backlog {
         // Marked as a replay. Acting on a message *feels* like handling it, so the separate `ack`
@@ -2514,6 +2534,7 @@ async fn drive(
             },
             msg = rx.recv() => match msg {
                 Some(Push::Msg { msg, mailbox, wake }) => {
+                    if replayed.remove(&msg.id) { continue; }
                     if send_msg(&mut tx, &msg, false, named(&mailbox).as_deref(), wake, &mailbox).await.is_err() { break; }
                 }
                 Some(Push::Cursor { mailbox, up_to }) => {
