@@ -437,7 +437,8 @@ async fn the_client_fails_when_the_broker_does_not_honour_the_key() {
     let r = rig().await;
     let old = listen(
         axum::Router::new()
-            .route("/send", axum::routing::post(|| async { axum::Json(json!({"id": "x", "pushed_to": 0})) }))
+            // The body is read before the answer, or closing on it can abort the client's connection.
+            .route("/send", axum::routing::post(|_: axum::body::Bytes| async { axum::Json(json!({"id": "x", "pushed_to": 0})) }))
             .route("/peers", axum::routing::get(|| async { axum::Json(json!({"live": [], "known": []})) })),
     )
     .await;

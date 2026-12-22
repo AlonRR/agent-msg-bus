@@ -149,7 +149,8 @@ async fn the_client_fails_when_the_broker_does_not_say_group() {
     // A broker that predates groups stores the message for nobody and answers as for any send.
     let old = axum::Router::new().route(
         "/send",
-        axum::routing::post(|| async { axum::Json(json!({"id": "20260101T000000000-000000001", "pushed_to": 0})) }),
+        // The body is read before the answer, or closing on it can abort the client's connection.
+        axum::routing::post(|_: axum::body::Bytes| async { axum::Json(json!({"id": "20260101T000000000-000000001", "pushed_to": 0})) }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());

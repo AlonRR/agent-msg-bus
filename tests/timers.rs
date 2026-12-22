@@ -251,7 +251,10 @@ async fn an_older_broker_is_named_as_the_reason() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new()).await.unwrap();
+        // Reads the whole request before its 404: answering with the body unread lets the close
+        // abort the client's connection (os error 10053) before it has read the answer.
+        let not_found = |_: axum::body::Bytes| async { axum::http::StatusCode::NOT_FOUND };
+        axum::serve(listener, axum::Router::new().fallback(not_found)).await.unwrap();
     });
     let dir = scratch();
     let r = Rig {
