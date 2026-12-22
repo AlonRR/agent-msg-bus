@@ -1,0 +1,51 @@
+name: audit
+
+# Checks every version in Cargo.lock against the RustSec advisory database. GitHub's own alerts do
+# not cover this: they read its dependency graph, which kept an old rustls for weeks after Cargo.lock
+# had the fixed one, so they were wrong about that one and could miss a real one.
+#
+# A workflow of its own, not a job in ci.yml: an advisory published today turns this red with no
+# change to the code, and that must not read as a broken build. The weekly run is what finds one
+# while nothing is being pushed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 9 * * 1' # Mondays, 09:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_AUDIT_VERSION: 0.23.0
+
+jobs:
+  audit:
+    name: known vulnerabilities in Cargo.lock
+    # Only on GitHub: another forge that reads this folder must not run it on a schedule.
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install --no-self-update
+
+      - name: Cache cargo-audit
+        id: tool
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}
+
+      - name: Install cargo-audit
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-audit --version "$CARGO_AUDIT_VERSION"
+
+      # Fails on a vulnerability. An unmaintained or yanked crate is printed as a warning and passes.
+      # One that does not apply here goes in .cargo/audit.toml under [advisories] ignore, with the reason.
+      - name: Audit
+        run: cargo audit
