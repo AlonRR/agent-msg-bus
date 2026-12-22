@@ -53,6 +53,8 @@ getrandom = "0.3"
 # test-util: a paused clock, so a test can make time jump the way a suspended laptop does and then
 # watch what the heartbeat timer does on "waking". No new crate - a feature of the one above.
 tokio = { version = "1", features = ["test-util"] }
+# A test counts the statements one request runs, to pin how often it passes over `messages`.
+rusqlite = { version = "0.44", features = ["bundled", "trace"] }
 # tests/tls.rs: a throwaway CA and server certificate, and a TLS front in front of a real broker.
 rcgen = "0.13"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

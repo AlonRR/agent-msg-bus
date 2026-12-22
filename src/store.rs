@@ -664,6 +664,12 @@ fn timer_row(r: &rusqlite::Row) -> rusqlite::Result<Timer> {
 }
 
 impl Store {
+    /// The connection, for a test that counts the statements a request runs or breaks a row.
+    #[cfg(test)]
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     pub fn open(path: &str) -> Result<Store> {
         let conn = Connection::open(path)?;
         // WAL so readers never block the writer. busy_timeout turns lock contention into a short
@@ -1877,57 +1883,83 @@ impl Store {
     /// makes the repo mailbox answer to the session's name, so without this the original, still
     /// addressed to that name and above the repo cursor, would show beside its own copy.
     pub fn pending_for(&self, addr: &str) -> Result<Vec<Message>> {
-        // Resolve to the mailbox first. An aliased name has no reading position of its own any
-        // more, and consulting the stale one it kept is what left a migrated-from address reporting
-        // mail the mailbox had already acked, with no ack able to move the number.
-        let owner = self.mailbox_of(addr)?;
-        let names = self.names_for(&owner)?;
-        let cursor: String = self
-            .conn
-            .query_row("SELECT up_to FROM cursors WHERE addr = ?1", params![owner], |r| r.get(0))
-            .unwrap_or_default();
+        let mut out = Vec::new();
+        self.pending_each(&[addr], true, &mut |_, m| out.push(m.clone()))?;
+        Ok(out)
+    }
 
-        let mut stmt = self.conn.prepare(
-            &format!("SELECT {MESSAGE_COLS}
+    /// What is pending for each of `addrs`, in one pass over `messages` however many they are:
+    /// `hit(i, m)` for each message pending for `addrs[i]`, oldest first. This is the unread rule;
+    /// `pending_for` is its one-address case. With `body` false every body is left empty, so a
+    /// caller that only counts does not read them.
+    pub fn pending_each(&self, addrs: &[&str], body: bool, hit: &mut dyn FnMut(usize, &Message)) -> Result<()> {
+        struct View {
+            owner: String,
+            names: Vec<String>,
+            cursor: String,
+            floors: Vec<(String, String)>,
+        }
+        let mut views = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            // Resolve to the mailbox first. An aliased name has no reading position of its own any
+            // more, and consulting the stale one it kept is what left a migrated-from address
+            // reporting mail the mailbox had already acked, with no ack able to move the number.
+            let owner = self.mailbox_of(addr)?;
+            let names = self.names_for(&owner)?;
+            let cursor: String = self
+                .conn
+                .query_row("SELECT up_to FROM cursors WHERE addr = ?1", params![owner], |r| r.get(0))
+                .unwrap_or_default();
+            // A name that is a drained session's gets a floor: its own cursor, which the drain moved
+            // past everything the session had read or that was copied. Mail addressed to it above
+            // the floor arrived after the drain and is the repo mailbox's; mail at or below it was
+            // the session's (acked, or copied), and the alias must not hand the repo that history as
+            // unread.
+            let mut floors = Vec::new();
+            for n in names.iter().filter(|n| **n != owner) {
+                if self.is_drained(n)? {
+                    floors.push((n.clone(), self.cursor_of(n)?));
+                }
+            }
+            views.push(View { owner, names, cursor, floors });
+        }
+        // Read from the oldest reading position; each row is then held against each address's own.
+        let Some(low) = views.iter().map(|v| v.cursor.as_str()).min() else { return Ok(()) };
+
+        let cols = if body { MESSAGE_COLS.to_string() } else { MESSAGE_COLS.replacen("body,", "'',", 1) };
+        // `own_too`: the sender's own address gets this row as well. Decided by what is stored, so
+        // a row from before `to_self` existed (NULL) stays hidden from its sender.
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {cols}, (kind = 'timer' OR drained_from IS NOT NULL OR to_self IS 1) AS own_too
                FROM messages
               WHERE id > ?1 AND withdrawn_at IS NULL
-                AND (sender <> ?2 OR kind = 'timer' OR drained_from IS NOT NULL OR to_self = 1)
                 AND id NOT IN (SELECT original_id FROM messages WHERE original_id IS NOT NULL)
-              ORDER BY id ASC"),
-        )?;
-        let rows = stmt.query_map(params![cursor, owner], message_row)?;
+              ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(params![low], |r| Ok((message_row(r)?, r.get::<_, bool>("own_too")?)))?;
 
         // Pattern matching stays in Rust rather than SQL GLOB: one implementation, directly unit
         // tested, with no dependency on SQLite's glob dialect quirks.
         //
-        // Matched against every name this address answers to, so a migrated mailbox receives mail
-        // that was addressed to its predecessor. A sender is still excluded by its own address,
-        // except from what it addressed to itself (`to_self`).
-        //
-        // A name that is a drained session's gets a floor: its own cursor, which the drain moved past
-        // everything the session had read or that was copied. Mail addressed to it above the floor
-        // arrived after the drain and is the repo mailbox's; mail at or below it was the session's
-        // (acked, or copied), and the alias must not hand the repo that history as unread.
-        let mut floors: Vec<(String, String)> = Vec::new();
-        for n in names.iter().filter(|n| **n != owner) {
-            if self.is_drained(n)? {
-                floors.push((n.clone(), self.cursor_of(n)?));
-            }
-        }
-        let reaches = |m: &Message| {
-            names.iter().any(|n| {
-                reaches(m, n)
-                    && floors.iter().find(|(f, _)| f == n).is_none_or(|(_, floor)| m.id.as_str() > floor.as_str())
-            })
-        };
-        let mut out = Vec::new();
+        // Matched against every name an address answers to, so a migrated mailbox receives mail that
+        // was addressed to its predecessor. A sender is still excluded by its own address, except
+        // from the rows marked `own_too`.
         for row in rows {
-            let m = row?;
-            if reaches(&m) {
-                out.push(m);
+            let (m, own_too) = row?;
+            for (i, v) in views.iter().enumerate() {
+                if m.id <= v.cursor || (m.from == v.owner && !own_too) {
+                    continue;
+                }
+                let addressed = v.names.iter().any(|n| {
+                    reaches(&m, n)
+                        && v.floors.iter().find(|(f, _)| f == n).is_none_or(|(_, floor)| m.id > *floor)
+                });
+                if addressed {
+                    hit(i, &m);
+                }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Read a single stored message back. Used by `/send` so the pushed frame is the row that was
@@ -2419,12 +2451,14 @@ impl Store {
             .query_map(params![machine], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_>>()?;
         let mut out = Vec::new();
-        for (addr, session_id, cwd, registered_at) in rows {
-            let waking: Vec<Message> = self
-                .pending_for(&addr)?
-                .into_iter()
-                .filter(|m| wanted.contains(&m.kind.to_lowercase()))
-                .collect();
+        let mut mail: Vec<Vec<Message>> = vec![Vec::new(); rows.len()];
+        let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        self.pending_each(&names, false, &mut |i, m| {
+            if wanted.contains(&m.kind.to_lowercase()) {
+                mail[i].push(m.clone());
+            }
+        })?;
+        for ((addr, session_id, cwd, registered_at), waking) in rows.into_iter().zip(mail) {
             let (Some(oldest), Some(newest)) = (waking.first(), waking.last()) else { continue };
             let mut found: Vec<String> = waking.iter().map(|m| m.kind.to_lowercase()).collect();
             found.sort();

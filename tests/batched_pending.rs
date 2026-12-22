@@ -19,6 +19,8 @@ const S1: &str = "machine-a/repo.aaaaaaaa";
 const S2: &str = "machine-a/repo.bbbbbbbb";
 const DONE: &str = "machine-a/done";
 const FAR: &str = "machine-b/far";
+/// Registered after the mail, its cursor row then removed: no reading position at all.
+const LATE: &str = "machine-a/late";
 
 /// `(address, the subjects unread there, oldest first)`. S1 was drained and OLD migrated, so each
 /// reads its new owner's mailbox.
@@ -26,6 +28,7 @@ const UNREAD: &[(&str, &[&str])] = &[
     (ALICE, &["crew", "all-a", "alice-timer", "alice-timer-pattern", "alice-self"]),
     (BOB, &["crew", "all-a", "alice-shout", "final", "bob-self"]),
     (DONE, &[]),
+    (LATE, &["all-a", "alice-shout"]),
     (NEW, &["to-old-unread", "to-new", "all-a", "alice-shout"]),
     (OLD, &["to-old-unread", "to-new", "all-a", "alice-shout"]),
     (REPO, &["s1-unread", "from-repo", "s1-late", "all-a", "alice-shout"]),
@@ -125,6 +128,11 @@ fn world(db: &Path) -> Store {
     // Everything DONE was sent is acked, so its cursor is past every other one.
     let last = send(&s, SENDER, DONE, "fyi", "done-last");
     s.ack(DONE, &last).unwrap();
+
+    // Registration gives an address a cursor, so this one's is removed: it reads from the start.
+    s.register(&reg(LATE)).unwrap();
+    let changed = rusqlite::Connection::open(db).unwrap().execute("DELETE FROM cursors WHERE addr = ?1", [LATE]).unwrap();
+    assert_eq!(changed, 1);
     s
 }
 
@@ -139,6 +147,27 @@ fn each_address_has_the_unread_mail_written_out_above() {
     for (addr, want) in UNREAD {
         assert_eq!(subjects(&s, addr), *want, "{addr}");
     }
+}
+
+/// The same lists from one call for every address at once, out of roster order.
+#[test]
+fn one_pass_over_all_the_addresses_gives_each_the_same_list() {
+    let d = dir();
+    let s = world(&d.join("bus.db"));
+    let addrs: Vec<&str> = UNREAD.iter().rev().map(|(a, _)| *a).collect();
+    let mut got: Vec<Vec<String>> = vec![Vec::new(); addrs.len()];
+    let mut bodies = Vec::new();
+    s.pending_each(&addrs, false, &mut |i, m| {
+        got[i].push(m.subject.clone());
+        bodies.push(m.body.clone());
+    })
+    .unwrap();
+    for (addr, got) in addrs.iter().zip(&got) {
+        let (_, want) = UNREAD.iter().find(|(a, _)| a == addr).unwrap();
+        assert_eq!(got, want, "{addr}");
+    }
+    assert!(bodies.iter().all(String::is_empty), "asked for no bodies");
+    assert_eq!(s.pending_for(BOB).unwrap().last().unwrap().body, "body of bob-self");
 }
 
 fn served() -> (Broker, Store) {
@@ -168,6 +197,7 @@ fn peers_counts_each_address_as_before() {
         row(ALICE, 5, &[]),
         row(BOB, 5, &[]),
         row(DONE, 0, &[]),
+        row(LATE, 2, &[]),
         row(NEW, 4, &[OLD]),
         row(REPO, 5, &[S1]),
         row(S2, 3, &[]),
@@ -233,6 +263,7 @@ fn pending_reports_each_address_as_before() {
         vec![
             want(ALICE, &["blocking", "fyi", "timer"]),
             want(BOB, &["blocking", "fyi"]),
+            want(LATE, fyi),
             want(NEW, &["fyi", "request"]),
             want(REPO, &["fyi", "job"]),
             want(S2, fyi),

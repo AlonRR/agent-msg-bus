@@ -31,6 +31,14 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`/peers` and `/pending` read the message table once per request.** Each went over it once for
+  every registered address, and every `watch` asks `/peers` every five minutes, so an idle broker
+  kept re-reading its whole database. The replies are unchanged, and so is what is unread; no schema
+  or client change. If the count itself fails, `/peers` still lists the roster with `pending` 0, now
+  on every row and not only the rows that failed.
+
 ### Changed
 
 - **A message to your own address is delivered.** When `--to` is exactly `--from`, the message is

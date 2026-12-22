@@ -2086,12 +2086,20 @@ async fn peers(
     };
     regs.retain(|r| visible(&r.addr, &allowed));
 
+    // One pass for the whole roster. If it fails the roster is still listed, with nothing pending,
+    // as a failed alias lookup leaves a row without its aliases.
+    let mut counts = vec![0usize; regs.len()];
+    let names: Vec<&str> = regs.iter().map(|r| r.addr.as_str()).collect();
+    if store.pending_each(&names, false, &mut |i, _| counts[i] += 1).is_err() {
+        counts.fill(0);
+    }
     let known = regs
         .into_iter()
-        .map(|r| KnownPeer {
+        .zip(counts)
+        .map(|(r, pending)| KnownPeer {
             version: r.version,
             live: st.hub.is_live(&r.addr),
-            pending: store.pending_for(&r.addr).map(|v| v.len()).unwrap_or(0),
+            pending,
             aliases: store.aliases_of(&r.addr).unwrap_or_default(),
             addr: r.addr,
             machine: r.machine,
@@ -2607,4 +2615,108 @@ async fn send_msg(
         }
     }
     tx.send(Ws::Text(v.to_string().into())).await
+}
+
+#[cfg(test)]
+mod pending_count_tests {
+    use super::*;
+    use crate::store::{NewMessage, Registration};
+
+    /// A broker state whose machine-a has `n` registered addresses, each with one unread message.
+    fn state(n: usize) -> AppState {
+        let store = Store::open(":memory:").unwrap();
+        for i in 0..n {
+            let addr = format!("machine-a/r{i}");
+            store
+                .register(&Registration {
+                    addr: addr.clone(),
+                    session_id: String::new(),
+                    version: String::new(),
+                    machine: "machine-a".into(),
+                    repo: String::new(),
+                    cwd: String::new(),
+                    pid: 0,
+                })
+                .unwrap();
+            store
+                .send(&NewMessage {
+                    from: "machine-a/sender".into(),
+                    to: addr,
+                    kind: "request".into(),
+                    subject: "s".into(),
+                    body: "b".into(),
+                    reply_to: String::new(),
+                })
+                .unwrap();
+        }
+        AppState { store: Arc::new(Mutex::new(store)), hub: Arc::new(Hub::new()), auth: Arc::new(Auth::disabled()) }
+    }
+
+    async fn json_of(r: Response) -> serde_json::Value {
+        assert_eq!(r.status(), 200);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn get_peers(st: &AppState) -> serde_json::Value {
+        let q = HashMap::from([("all".to_string(), "1".to_string())]);
+        json_of(peers(State(st.clone()), HeaderMap::new(), Query(q)).await).await
+    }
+
+    async fn get_pending(st: &AppState) -> serde_json::Value {
+        let q = HashMap::from([("machine".to_string(), "machine-a".to_string())]);
+        json_of(pending(State(st.clone()), HeaderMap::new(), Query(q)).await).await
+    }
+
+    /// Count the statements that name `messages` from here on: each run of one is a pass over it.
+    fn count_passes(st: &AppState) -> Arc<std::sync::atomic::AtomicUsize> {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = passes.clone();
+        st.store
+            .lock()
+            .unwrap()
+            .conn_mut()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |e: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = e {
+                        if sql.split_whitespace().any(|w| w == "messages") {
+                            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        passes
+    }
+
+    #[tokio::test]
+    async fn peers_and_pending_pass_over_messages_once_however_many_addresses() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut seen = Vec::new();
+        for n in [3, 30] {
+            let st = state(n);
+            let passes = count_passes(&st);
+            let v = get_peers(&st).await;
+            let for_peers = passes.swap(0, SeqCst);
+            let w = get_pending(&st).await;
+            let for_pending = passes.load(SeqCst);
+            assert_eq!(v["known"].as_array().unwrap().len(), n);
+            assert_eq!(w["addresses"].as_array().unwrap().len(), n);
+            seen.push((n, for_peers, for_pending));
+        }
+        assert_eq!(seen, vec![(3, 1, 1), (30, 1, 1)], "(addresses, passes for /peers, for /pending)");
+    }
+
+    /// The roster outlives a count that fails, as it outlives a failed alias lookup.
+    #[tokio::test]
+    async fn peers_lists_the_roster_with_nothing_pending_when_the_count_fails() {
+        let st = state(3);
+        // A kind that is not text cannot be read back.
+        st.store.lock().unwrap().conn_mut().execute("UPDATE messages SET kind = x'00'", []).unwrap();
+        let v = get_peers(&st).await;
+        let pending: Vec<_> = v["known"].as_array().unwrap().iter().map(|r| r["pending"].clone()).collect();
+        assert_eq!(pending, vec![0, 0, 0]);
+    }
 }
