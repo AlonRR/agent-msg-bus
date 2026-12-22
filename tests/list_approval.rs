@@ -36,7 +36,10 @@ fn members(b: &Broker, list: &str) -> String {
 #[test]
 fn approving_applies_the_change_and_marks_the_request_in_one_step() {
     let b = rig();
-    let id = request(&b, C, "group/home", "add", C);
+    // Asked by a session of the mailbox that is added: the broker posts "request approved" to the
+    // asker on its next one-second tick, before or after the broadcast below, so the inbox this
+    // test reads must not be the asker's.
+    let id = request(&b, "machine-c/inbox.0123abcd", "group/home", "add", C);
     assert!(!members(&b, "group/home").contains(C), "a request changed a group");
     let (ok, out, err) = b.host(&["approve", &id.to_string(), "--expect", &format!("group/home add {C}")]);
     assert!(ok, "{out} {err}");
