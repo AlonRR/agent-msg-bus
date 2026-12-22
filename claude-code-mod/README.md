@@ -302,8 +302,8 @@ CHANGELOG step 5), so a machine whose marketplace is on Gitea follows what was l
   from another address, and the user saw the status line show `bus: 1 unread`. After a second
   message, the user reported the trial working; what was asked was the toast on a rising count
   and the line clearing after the session acked. The broker side was checked with
-  `read --unread --json` each time. A message a session sends to itself never counts, because the
-  broker never delivers a sender its own mail, so a trial needs a second sender address.
+  `read --unread --json` each time. A message a session sent to itself never counted then, because
+  that broker did not deliver a sender its own mail, so the trial used a second sender address.
 - The install above, from the git URL pinned to `v0.4.27`, on the same machine.
 
 - A session in the desktop app, 15 Oct 2026, with the mod installed as above: the user reported

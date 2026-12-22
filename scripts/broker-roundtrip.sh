@@ -5,7 +5,7 @@
 #   scripts/broker-roundtrip.sh <machine>
 #
 # Registers <machine>/amb-selftest-a and <machine>/amb-selftest-b, sends a message with a fresh body from
-# a to b (the broker never delivers a sender its own mail, hence two addresses), reads it back on b,
+# a to b (two addresses, so a broker without self-delivery passes too), reads it back on b,
 # checks the body and sender, acks it, checks nothing is left unread, and forgets both addresses, on
 # success and on failure alike. The addresses are plain `<repo>` shapes, never session addresses.
 #

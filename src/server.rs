@@ -240,7 +240,9 @@ fn reply(mut v: serde_json::Value, warning: Option<String>) -> Response {
 /// answered by hashing files on each machine. This is the one endpoint every client can already
 /// reach without a token, which makes it the right place to answer it.
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({"ok": true, "role": "broker", "version": crate::VERSION}))
+    // `self_delivery`: a message to the sender's own address is delivered. Said as a capability, for
+    // a client that must know before it sends (`job run`).
+    Json(serde_json::json!({"ok": true, "role": "broker", "version": crate::VERSION, "self_delivery": true}))
 }
 
 #[derive(Deserialize)]
@@ -658,8 +660,9 @@ fn delivery_report(st: &AppState, stored: &Message) -> serde_json::Value {
 
     // `pushed_to: 0` is ambiguous, and it is the only number a sender sees. It means "nobody live
     // matched", which covers three very different situations: the recipient is offline and the
-    // message queued (fine), the address is a typo (not fine), or the sender addressed itself and a
-    // sender is never echoed its own message (fine, and invisible).
+    // message queued (fine), the address is a typo (not fine), or a pattern or group matched the
+    // sender and a sender is never echoed its own broadcast (fine, and invisible). A message to the
+    // sender's own address is not the third: it is queued like any other.
     //
     // machine-b hit the third while probing its own inbox - self-send is what anyone reaches for first
     // to test delivery - and got the exact signature of a dead subscription three times while every
@@ -673,7 +676,7 @@ fn delivery_report(st: &AppState, stored: &Message) -> serde_json::Value {
     let known = st.store.lock().unwrap().message_is_known(stored).unwrap_or(true);
     let reason = if pushed > 0 {
         None
-    } else if self_addressed && !stored.is_reminder() {
+    } else if self_addressed && !stored.is_reminder() && !stored.is_to_self() {
         Some("a sender is never sent its own message; this is not a delivery failure".to_string())
     } else if known {
         Some("queued for a known address that is not currently subscribed; it will be delivered on connect".to_string())
@@ -999,14 +1002,6 @@ async fn set_timer(
         Err(why) => return bad_request(&why),
     };
     let kind = if b.kind.eq_ignore_ascii_case("timer") { "timer".to_string() } else { b.kind };
-    // A sender never receives its own mail, except a reminder: kind `timer`. Refused here rather
-    // than held and then silently dropped when it comes due.
-    if b.to == b.from && kind != "timer" {
-        return bad_request(&format!(
-            "a timer addressed to its own sender must have kind `timer` (it has `{kind}`): a sender \
-             is never delivered its own mail, and a reminder is the one exception"
-        ));
-    }
     let limited = send_limit_refusal(&st, &st.store.lock().unwrap(), bearer.as_deref(), "timer", (&b.from, &b.to), None);
     if let Some(refused) = limited {
         return refused;

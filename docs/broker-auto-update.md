@@ -174,8 +174,8 @@ Output: `VERDICT <word> <reason> [class=patch|minor tag_oid=<oid> tagged=<epoch>
 
 ### 5.3 `scripts/broker-roundtrip.sh <machine>`
 
-Registers `<machine>/amb-selftest-a` and `-b`, sends a fresh body from a to b (the broker never delivers
-a sender its own mail), reads it back on b and checks body and sender, acks it, checks nothing is
+Registers `<machine>/amb-selftest-a` and `-b`, sends a fresh body from a to b (two addresses, so a broker
+without self-delivery passes too), reads it back on b and checks body and sender, acks it, checks nothing is
 unread, and forgets both, on success and on failure. `<machine>` must be one the token acts for. Settings:
 `AMB_CLI`, `AMB_URL` (or, as the swap script's smoke command, `AMB_SMOKE_HEALTH` is used as the URL),
 `AMB_TOKEN`, `AMB_CA_FILE`, `AMB_RT_TIMEOUT`. Output one line, `ROUNDTRIP ok sent=<id>` or `ROUNDTRIP

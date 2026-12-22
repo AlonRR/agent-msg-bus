@@ -587,8 +587,8 @@ enum JobCmd {
         /// The session to tell: its bus address.
         #[arg(long)]
         to: String,
-        /// Send from this address instead of `<machine>/job`. Must be on this token's machine,
-        /// and must not be TO: the broker never delivers a sender its own mail.
+        /// Send from this address instead of `<machine>/job`. Must be on this token's machine.
+        /// It may be TO only with a broker that delivers a sender its own mail.
         #[arg(long)]
         from: Option<String>,
         /// What the messages call the job. Default: the command, cut short.
@@ -619,8 +619,8 @@ enum JobCmd {
         /// The session to tell: its bus address.
         #[arg(long)]
         to: String,
-        /// Send from this address instead of `<machine>/job`. Must be on this token's machine,
-        /// and must not be TO.
+        /// Send from this address instead of `<machine>/job`. Must be on this token's machine.
+        /// It may be TO only with a broker that delivers a sender its own mail.
         #[arg(long)]
         from: Option<String>,
         /// What the messages call the job. Default: `pid <pid>`, or the file's name.
@@ -684,12 +684,6 @@ fn job_run(
             }
         },
     };
-    if from == to {
-        return usage(format!(
-            "--to {to} is the address the job sends from, and the broker never delivers a sender its own mail; \
-             pass --from with another address on this machine"
-        ));
-    }
     let pattern = match pattern {
         Some(p) => match regex_lite::Regex::new(p) {
             Ok(re) => Some((re, p.to_string())),
@@ -706,6 +700,20 @@ fn job_run(
     };
     let (url, token, ca_file) = resolve_conn(cli);
     let c = cli_client(&url, &token, &ca_file);
+    // A broker from before self-delivery stores such a report and never delivers it, so ask before
+    // the command runs.
+    if from == to {
+        let why = match c.broker_health() {
+            Some(h) if h.get("self_delivery").and_then(|v| v.as_bool()) == Some(true) => None,
+            Some(_) => Some("this broker does not deliver a sender its own mail"),
+            None => Some("the broker could not be asked whether it delivers a sender its own mail"),
+        };
+        if let Some(why) = why {
+            return usage(format!(
+                "--to {to} is the address the job sends from, and {why}; pass --from with another address on this machine"
+            ));
+        }
+    }
     let default_name = match &target {
         JobTarget::Run(command) => job::default_name(command),
         JobTarget::Watch { pid: Some(p), .. } => format!("pid {p}"),

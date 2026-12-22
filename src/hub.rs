@@ -92,8 +92,8 @@ impl Hub {
     }
 
     /// Tell each feed watching an address's machine that `msg` reached it. `reached` is every
-    /// registered address the message matched, with its machine. The sender is never told of its
-    /// own message, as `deliver_to` never pushes it one. Metadata only: no subject, no body.
+    /// registered address the message matched, with its machine. A sender is told of its own
+    /// message only when it addressed itself, as in `deliver_to`. Metadata only: no subject, no body.
     pub fn notify_feeds(&self, msg: &Message, reached: &[(String, String)]) {
         let feeds = self.feeds.lock().unwrap();
         let kind = msg.kind.to_lowercase();
@@ -102,7 +102,7 @@ impl Hub {
                 continue;
             }
             for (addr, machine) in reached {
-                if machine != &feed.machine || (addr == &msg.from && !msg.is_reminder()) {
+                if machine != &feed.machine || (addr == &msg.from && !msg.is_reminder() && !msg.is_to_self()) {
                     continue;
                 }
                 let _ = feed.tx.send(serde_json::json!({
@@ -191,7 +191,7 @@ impl Hub {
     pub fn deliver_to(&self, msg: &Message, targets: &[(String, String)]) -> usize {
         let conns = self.conns.lock().unwrap();
         let mut sent = 0;
-        let live = |addr: &String| addr != &msg.from || msg.is_reminder();
+        let live = |addr: &String| addr != &msg.from || msg.is_reminder() || msg.is_to_self();
         let waker: Option<&String> = targets
             .iter()
             .filter(|(addr, mailbox)| addr != mailbox && live(addr))
@@ -199,7 +199,8 @@ impl Hub {
             .min()
             .map(|(_, addr)| addr);
         for (addr, mailbox) in targets {
-            // A sender is never pushed its own message, except a reminder it set for itself.
+            // A sender is not pushed its own broadcast; it is pushed what it addressed to itself, and
+            // its own reminders.
             if !live(addr) {
                 continue;
             }

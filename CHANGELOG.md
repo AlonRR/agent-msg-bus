@@ -31,6 +31,17 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Changed
+
+- **A message to your own address is delivered.** When `--to` is exactly `--from`, the message is
+  pushed, listed by `read --unread`, counted, acked and receipted like any other. A wildcard or a
+  group that only matches the sender still skips it. What an older broker stored stays unseen: a new
+  nullable column, `messages.to_self`, marks only what is stored from now on, and an older build
+  opens the same database.
+- **A delayed send to yourself may be of any kind**, not only `timer`.
+- **`job run` and `job watch` accept `--to` equal to `--from`** when the broker's `/health` says
+  `self_delivery`; with any other broker, or one that cannot be asked, they refuse as before.
+
 ## [0.5.5] — 2026-12-21
 
 ### Fixed

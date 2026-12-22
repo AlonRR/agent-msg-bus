@@ -140,6 +140,34 @@ async fn a_member_gets_racing_messages_from_both_mailboxes_once() {
     assert_eq!(have, want, "each message exactly once: {got:?}");
 }
 
+/// A sender's message to itself is pushed live and read into the backlog like any other, so it
+/// must be skipped the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_self_send_made_while_the_socket_connects_arrives_once() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let r = rig("self").await;
+    let gate = Arc::new(Semaphore::new(0));
+    *SUB_REPLAY_GATE.lock().unwrap() = Some(gate.clone());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(&r, &format!("addr={TO}"))).await.unwrap();
+    let url = format!("{}/send", r.base);
+    let id = tokio::task::spawn_blocking(move || {
+        let v: Value = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {TOKEN_B}"))
+            .send_json(json!({"from": TO, "to": TO, "subject": "mine", "body": ""}))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        v["id"].as_str().unwrap().to_string()
+    })
+    .await
+    .unwrap();
+    gate.add_permits(1);
+    let got = frames_until_quiet(&mut ws, Duration::from_millis(700)).await;
+    *SUB_REPLAY_GATE.lock().unwrap() = None;
+    let ids: Vec<&str> = got.iter().map(|(i, _)| i.as_str()).collect();
+    assert_eq!(ids, [id.as_str()], "exactly once: {got:?}");
+}
+
 /// The skip must not eat a message that was not replayed: one sent after the backlog was read is
 /// still pushed.
 #[tokio::test(flavor = "multi_thread")]

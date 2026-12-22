@@ -379,13 +379,14 @@ async fn a_send_that_pushed_to_nobody_explains_why() {
     let _sock = connect(&h, "machine-a/solo").await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // Self-send: live subscriber, but a sender is never echoed its own message.
+    // A broadcast matching only its sender: live subscriber, but a sender is not pushed its own
+    // broadcast.
     let base = h.base.clone();
     let selfsend: serde_json::Value = blocking(move || {
         ureq::post(&format!("{base}/send"))
             .set("Authorization", &format!("Bearer {TOKEN}"))
             .send_json(serde_json::json!({
-                "from": "machine-a/solo", "to": "machine-a/solo", "subject": "probe", "body": ""
+                "from": "machine-a/solo", "to": "machine-a/*", "subject": "probe", "body": ""
             }))
             .unwrap()
             .into_json()

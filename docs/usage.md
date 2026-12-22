@@ -365,6 +365,17 @@ its own durable mailbox, separate from whoever else is in that repo. A **pinned*
 swapped for a fallback — a pin is an explicit claim, so a collision on one is an error you should
 see rather than a quiet rename.
 
+### A message to your own address
+
+A send whose `--to` is exactly its `--from` is delivered like any other mail: pushed to a live
+socket, listed by `read --unread`, counted, acked, and answered with a receipt if one was asked for.
+A wildcard or a group that only happens to match the sender still skips it. A session address and
+its repo address are two different addresses: a session that writes to its repo address is not
+pushed the message, and sees it as the repo mailbox's mail when it reads both.
+
+A broker without this (`/health` has no `self_delivery`) stores such a message and never delivers
+it, saying so in the send's note. What it stored then stays unseen after the broker is updated.
+
 ### Session addresses (0.5.0)
 
 How a session's address is decided, in order:
@@ -533,9 +544,10 @@ agent-msg-bus job run --to <me> --name scrape --match 'ERROR|captcha' --every 30
   ones wait for the interval and go together, with their count and the newest 10 lines. Matches
   still waiting when the command ends go with the end message.
 - **It sends from `<machine>/job`**, the machine in this client's config, never as the session it
-  reports to. The broker never delivers a sender its own mail, so a `--to` equal to the sender is
-  refused before the command runs; under token binding a token can only send from its own machine
-  anyway. `--from` names another address on the same machine.
+  reports to. `--from` names another address on the same machine; under token binding a token can
+  only send from its own machine anyway. A `--to` equal to the sender is refused before the command
+  runs unless the broker says in `/health` that it delivers a sender its own mail
+  (`self_delivery`): an older one would store the report and never show it.
 - **A broker restart does not lose the end.** The end message is retried with backoff for 15
   minutes. If it never gets through, `job run` prints it to stderr and exits 75. A match message
   that fails is kept and goes with the next one, or with the end.
@@ -577,9 +589,8 @@ agent-msg-bus remind <me> --list            # timers <me> set or is waiting for
 agent-msg-bus remind <me> --cancel <timer id>
 ```
 
-- **`remind`** is a message of kind `timer` from an address to itself: the one message an address is
-  ever delivered from itself. A delayed `send` to yourself must be kind `timer` too, and the broker
-  refuses anything else rather than hold it and drop it.
+- **`remind`** is a message of kind `timer` from an address to itself. A delayed `send` to yourself
+  may be of any kind (a broker without `self_delivery` refuses every kind but `timer`).
 - **Times name their zone.** `--at` takes `2026-11-17T09:00:00Z` or `…+02:00`; a time without one is
   refused, as is one already past, or one more than 400 days ahead. `--in` takes `30s`, `10m`, `2h`
   or `1d`, counted on the broker's clock.

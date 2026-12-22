@@ -50,6 +50,22 @@ fn a_limited_sender_with_no_list_reaches_nobody_not_even_under_a_made_up_name() 
     assert_eq!(b.stored(), before, "something was stored for a refused send");
 }
 
+/// Delivering a sender its own mail adds no way past its list: its own address is one more
+/// recipient, which the list names or not.
+#[test]
+fn a_limited_sender_reaches_itself_only_if_its_list_says_so() {
+    let b = rig();
+    add(&b, LIST, B);
+    let before = b.stored();
+    assert_eq!(b.send(TOKEN_C, ENV, ENV, "s").0, 403);
+    assert_eq!(timer(&b, TOKEN_C, ENV, ENV).0, 403);
+    assert_eq!(b.stored(), before);
+    assert!(b.get(TOKEN_C, &format!("/timers?addr={ENV}")).1["timers"].as_array().unwrap().is_empty());
+    add(&b, LIST, ENV);
+    assert_eq!(b.send(TOKEN_C, ENV, ENV, "s").0, 200);
+    assert_eq!(timer(&b, TOKEN_C, ENV, ENV).0, 200);
+}
+
 #[test]
 fn each_route_refuses_a_recipient_outside_the_list_and_stores_nothing() {
     let b = rig();

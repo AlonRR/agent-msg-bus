@@ -127,8 +127,8 @@ async fn the_end_reaches_the_parent_with_exit_code_run_time_and_last_lines() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_recipient_sees_it_unread_so_the_mod_wakes_for_it() {
-    // The broker never delivers a sender its own mail. A default sender equal to the recipient
-    // would make the one message that matters vanish with an id and no error.
+    // The default sender is the machine's job address, never the session it reports to, so the
+    // report is mail from another address to every broker, old or new.
     let e = env();
     let base = broker(&e).await;
     let b = base.clone();
@@ -150,25 +150,64 @@ async fn the_recipient_sees_it_unread_so_the_mod_wakes_for_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_recipient_equal_to_the_sender_is_refused_before_the_command_runs() {
+async fn a_job_reports_to_the_address_it_sends_from_when_the_broker_delivers_that() {
     let e = env();
     let base = broker(&e).await;
+    let b = base.clone();
+    // A mailbox is read by the session registered on it.
+    blocking(move || Client::new(&b, TOKEN).register("machine-a/job", "s", "machine-a", "job", "/w", 1).unwrap())
+        .await;
+    let b = base.clone();
+    let out = blocking(move || {
+        let e = Env { dir: e.dir, home: e.home };
+        job_run(&e, &b, &["--to", "machine-a/job"], &three_lines_then_3())
+    })
+    .await;
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let b = base.clone();
+    let (unread, total) = blocking(move || Client::new(&b, TOKEN).read_unread("machine-a/job", 100).unwrap()).await;
+    assert_eq!((unread.len(), total), (1, 1), "the report is unread: {unread:?}");
+}
+
+/// Run a job to its own sender against `base`, and check it was refused before the command ran.
+async fn refused_before_running(e: Env, base: String, why: &str) {
     let marker = e.dir.join("ran.txt");
     let script = if cfg!(windows) {
         format!("echo x> \"{}\"", marker.display())
     } else {
         format!("echo x > '{}'", marker.display())
     };
-    let b = base.clone();
     let out = blocking(move || {
         let e = Env { dir: e.dir, home: e.home };
-        job_run(&e, &b, &["--to", "machine-a/job"], &shell(&script))
+        job_run(&e, &base, &["--to", "machine-a/job"], &shell(&script))
     })
     .await;
     assert_eq!(out.status.code(), Some(2), "refused as a usage error: {out:?}");
     assert!(!marker.exists(), "the command must not run");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("own mail"), "says why: {err}");
+    assert!(err.contains("own mail") && err.contains(why), "says why: {err}");
+}
+
+/// A broker from before self-delivery would store the report and never deliver it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recipient_equal_to_the_sender_is_refused_with_a_broker_that_would_drop_it() {
+    let e = env();
+    let state = AppState {
+        store: Arc::new(Mutex::new(Store::open(e.dir.join("bus.db").to_str().unwrap()).unwrap())),
+        hub: Arc::new(Hub::new()),
+        auth: Arc::new(Auth::from_file(e.dir.join("tokens.json").to_str().unwrap()).unwrap()),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    // The `/health` of a released broker without the feature.
+    tokio::spawn(async move { axum::serve(listener, common::app_reporting(state, "0.5.5")).await.unwrap() });
+    refused_before_running(e, base, "does not deliver").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recipient_equal_to_the_sender_is_refused_when_the_broker_cannot_be_asked() {
+    let e = env();
+    refused_before_running(e, "http://127.0.0.1:1".to_string(), "could not be asked").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

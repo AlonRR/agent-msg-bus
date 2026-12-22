@@ -239,7 +239,7 @@ here.
 | `POST /ack` | `{addr, up_to_id}` |
 | `GET /peers` | live + known addresses |
 | `GET /pending/sub?machine=…&kinds=…` | added in 0.4.35: WebSocket, one text frame per new message of those kinds and registered address reached on the machine, `{address, id, kind, ts}`; no replay; claims no address and consumes nothing |
-| `POST /timer` | added in 0.4.37: `{from, to, kind, subject, body, reply_to, at \| in_secs}` → `{id, due}`; holds the message until `due`, then delivers it as `/send` would. `at` is RFC 3339 with its zone; `in_secs` counts on the broker's clock. A timer to its own sender must be kind `timer` |
+| `POST /timer` | added in 0.4.37: `{from, to, kind, subject, body, reply_to, at \| in_secs}` → `{id, due}`; holds the message until `due`, then delivers it as `/send` would. `at` is RFC 3339 with its zone; `in_secs` counts on the broker's clock. A timer to its own sender had to be kind `timer` until self-delivery (`/health` `self_delivery`) |
 | `GET /timers?addr=…` | added in 0.4.37: `{addr, timers: [{id, due, set_at, from, to, kind, subject, body, reply_to}]}`, the timers `addr` set or is held for; read-only |
 | `POST /timer/cancel` | added in 0.4.37: `{addr, id}`; only the address that set it; 404 when it is not held |
 | `GET /pending?machine=…&kinds=…` | added in 0.4.35: one machine's addresses with unread mail of those kinds, `{schema, machine, kinds, addresses: [{address, session_id, cwd, registered_at, pending, kinds, oldest_ts, newest_id, subscribed}]}`; read-only |
@@ -932,10 +932,10 @@ A wake is then one mechanism, tested once, and the bus stays the only record, as
   timer away before it was ever delivered. A timer gets an id of its own (`t` and the shape of a
   message id), and becomes an ordinary message, with an id minted then, when it comes due. Firing
   moves it in one transaction.
-- **Self-delivery.** A sender is never sent its own message (`src/store.rs` `pending_for`,
-  `src/hub.rs`). Kind `timer` is the one exception, on every path: unread mail, a live socket,
-  `/pending` and its feed. A timer to its own sender with any other kind is refused when it is set,
-  rather than held and then silently dropped.
+- **Self-delivery.** A message whose recipient is exactly its sender is delivered like any other
+  (`store::is_self_send`): unread mail, a live socket, `/pending` and its feed, a receipt. It is
+  marked when stored (`messages.to_self`), so what an older build stored, and never showed, stays
+  unseen. A pattern or a group that only matches the sender still skips it, except for kind `timer`.
 - **Due time is compared against the wall clock, never measured with `Instant`.** `Instant` keeps
   counting while a machine sleeps (*Known limitations*, below). The broker holds the time as UTC
   text, like `ts`, and compares it with the current time.
@@ -1036,9 +1036,9 @@ A wake is then one mechanism, tested once, and the bus stays the only record, as
 
 - **It sends from `<machine>/job`**, the machine in the client's config. Deriving the sender from the
   working directory, as `whoami` does, would make it equal the parent's address whenever a session
-  starts a job from its own repo, and the broker never delivers a sender its own mail: the one
-  message that matters would get an id and vanish. A `--to` equal to the sender is refused before
-  the command runs.
+  starts a job from its own repo, and a broker without self-delivery never delivers a sender its own
+  mail: the one message that matters would get an id and vanish. With such a broker a `--to` equal
+  to the sender is refused before the command runs.
 - **The batching rule is a pure state machine fed with times** (`job::Batcher`), so it is tested
   without sleeping. Two integration tests run a real child against a real broker.
 - **The end message is retried for 15 minutes**, backing off from 1 s to 30 s, because broker

@@ -12,9 +12,9 @@
 //! sets the interval itself. Matches still held when the command ends go with the end message,
 //! which is never held back.
 //!
-//! **From where.** From `<machine>/job`, the machine of this client's config, never as the session
-//! it reports to: the broker never delivers a sender its own mail, and under token binding a token
-//! acts only for its own machine.
+//! **From where.** From `<machine>/job`, the machine of this client's config, not as the session
+//! it reports to: a broker from before self-delivery never delivers a sender its own mail, and
+//! under token binding a token acts only for its own machine.
 //!
 //! **Surviving a broker restart.** The end message is retried with backoff for a bounded time, so
 //! a job that ends while the broker is being swapped still reports. If it never gets through, the

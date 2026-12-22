@@ -128,7 +128,7 @@ fn an_old_schema_database_opens_with_its_rows_and_gains_columns() {
     assert!(id > unread[0].id, "a new message sorts after the old one");
     drop(store);
     let conn = Connection::open(&path).unwrap();
-    for (table, col) in [("messages", "signed_by"), ("messages", "drained_from"), ("registry", "provisional"), ("registry", "version")] {
+    for (table, col) in [("messages", "signed_by"), ("messages", "drained_from"), ("messages", "to_self"), ("registry", "provisional"), ("registry", "version")] {
         let n: i64 = conn.query_row(&format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = '{col}'"), [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "{table}.{col} was added");
     }

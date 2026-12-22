@@ -19,11 +19,22 @@ pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl Message {
-    /// Kind `timer`: the one kind delivered to its own sender, so a session's reminder to itself
-    /// arrives. The broker only lets a timer be addressed to its own sender with this kind.
+    /// Kind `timer`: delivered to its own sender even when addressed by a pattern or a group, so
+    /// a session's reminder arrives however it was addressed.
     pub fn is_reminder(&self) -> bool {
         self.kind == "timer"
     }
+
+    /// Addressed by the sender to its own address: delivered like any other mail.
+    pub fn is_to_self(&self) -> bool {
+        is_self_send(&self.from, &self.to)
+    }
+}
+
+/// Is `to` the sender's own address, exactly? A pattern or a group that only matches the sender is
+/// not: a sender is never sent its own broadcast.
+pub fn is_self_send(from: &str, to: &str) -> bool {
+    from == to && !to.contains('*') && !is_group_address(to)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -769,6 +780,10 @@ impl Store {
             // For a message sent to a group: its members when it was sent, one per line. NULL on
             // every other message, and on a message from before groups.
             ("group_members", "ALTER TABLE messages ADD COLUMN group_members TEXT;"),
+            // 1 on a message its sender addressed to its own address (`is_self_send`), set when it
+            // is stored. NULL on every other message, and on every message stored by a build from
+            // before these were delivered, so an upgrade does not turn old ones up as unread.
+            ("to_self", "ALTER TABLE messages ADD COLUMN to_self INTEGER;"),
         ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1")?
@@ -1341,9 +1356,9 @@ impl Store {
             None
         };
         self.conn.execute(
-            "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, receipt, replaces, signed_by, group_members)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![id, ts, m.from, m.to, m.kind, m.subject, m.body, m.reply_to, receipt, replaces, signed_by, members],
+            "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, receipt, replaces, signed_by, group_members, to_self)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![id, ts, m.from, m.to, m.kind, m.subject, m.body, m.reply_to, receipt, replaces, signed_by, members, is_self_send(&m.from, &m.to).then_some(1)],
         )?;
         Ok(id)
     }
@@ -1622,9 +1637,9 @@ impl Store {
             let newest: Option<String> = tx.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0))?;
             let (id, ts) = mint_after(newest.as_deref(), now);
             tx.execute(
-                "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, signed_by, group_members)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, (SELECT signed_by FROM timers WHERE id = ?9), ?10)",
-                params![id, ts, t.from, t.to, t.kind, t.subject, t.body, t.reply_to, t.id, members],
+                "INSERT INTO messages(id, ts, sender, recipient, kind, subject, body, reply_to, signed_by, group_members, to_self)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, (SELECT signed_by FROM timers WHERE id = ?9), ?10, ?11)",
+                params![id, ts, t.from, t.to, t.kind, t.subject, t.body, t.reply_to, t.id, members, is_self_send(&t.from, &t.to).then_some(1)],
             )?;
             tx.execute("DELETE FROM timers WHERE id = ?1", params![t.id])?;
             ids.push(id);
@@ -1876,7 +1891,7 @@ impl Store {
             &format!("SELECT {MESSAGE_COLS}
                FROM messages
               WHERE id > ?1 AND withdrawn_at IS NULL
-                AND (sender <> ?2 OR kind = 'timer' OR drained_from IS NOT NULL)
+                AND (sender <> ?2 OR kind = 'timer' OR drained_from IS NOT NULL OR to_self = 1)
                 AND id NOT IN (SELECT original_id FROM messages WHERE original_id IS NOT NULL)
               ORDER BY id ASC"),
         )?;
@@ -1886,7 +1901,8 @@ impl Store {
         // tested, with no dependency on SQLite's glob dialect quirks.
         //
         // Matched against every name this address answers to, so a migrated mailbox receives mail
-        // that was addressed to its predecessor. The sender is still excluded by its own address.
+        // that was addressed to its predecessor. A sender is still excluded by its own address,
+        // except from what it addressed to itself (`to_self`).
         //
         // A name that is a drained session's gets a floor: its own cursor, which the drain moved past
         // everything the session had read or that was copied. Mail addressed to it above the floor
@@ -2007,7 +2023,7 @@ impl Store {
             let mut stmt = self.conn.prepare(
                 "SELECT id, sender, recipient, subject, original_id, group_members FROM messages
                   WHERE receipt = 1 AND receipted_at IS NULL AND withdrawn_at IS NULL
-                    AND id > ?1 AND id <= ?2 AND sender <> ?3
+                    AND id > ?1 AND id <= ?2 AND (sender <> ?3 OR to_self = 1)
                     AND id NOT IN (SELECT original_id FROM messages WHERE original_id IS NOT NULL)
                   ORDER BY id ASC",
             )?;
@@ -4038,11 +4054,13 @@ mod timer_tests {
     }
 
     #[test]
-    fn an_ordinary_message_to_oneself_is_still_not_delivered() {
+    fn an_ordinary_message_to_oneself_is_delivered_and_a_broadcast_is_not() {
         let s = store();
         s.register(&reg("machine-a/a")).unwrap();
-        s.send(&msg("machine-a/a", "machine-a/a", "fyi", "echo")).unwrap();
-        assert!(s.pending_for("machine-a/a").unwrap().is_empty());
+        let id = s.send(&msg("machine-a/a", "machine-a/a", "fyi", "echo")).unwrap();
+        s.send(&msg("machine-a/a", "machine-a/*", "fyi", "to everyone")).unwrap();
+        let got: Vec<String> = s.pending_for("machine-a/a").unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(got, [id]);
     }
 
     #[test]

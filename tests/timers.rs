@@ -189,14 +189,16 @@ async fn a_due_reminder_counts_as_pending_and_reaches_the_feed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_timer_to_oneself_must_be_a_reminder() {
+async fn a_delayed_send_to_oneself_of_any_kind_is_delivered_when_due() {
     let r = rig(false).await;
+    register(&r, "machine-a/me").await;
     let c = client(&r);
-    let err = blocking(move || {
-        c.set_timer("machine-a/me", "machine-a/me", "request", "s", "", "", None, Some(60)).unwrap_err().to_string()
-    })
-    .await;
-    assert!(err.contains("400") && err.contains("timer"), "{err}");
+    blocking(move || c.set_timer("machine-a/me", "machine-a/me", "request", "later", "", "", None, Some(0)).unwrap())
+        .await;
+    fire_timers(&r.state, time::OffsetDateTime::now_utc());
+    let got = unread_within(&r, "machine-a/me", 1, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!((got[0].kind.as_str(), got[0].subject.as_str()), ("request", "later"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

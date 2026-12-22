@@ -111,18 +111,27 @@ async fn a_waking_message_to_the_machine_is_one_line_of_metadata() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_fyi_another_machine_and_a_self_send_give_no_line() {
+async fn an_fyi_and_another_machine_give_no_line() {
     let b = broker().await;
     let c = registered(&b).await;
     let mut s = feed(&b, "").await;
     send(&c, "machine-a/peer", "machine-a/one", "fyi").await;
     send(&c, "machine-a/peer", "machine-b/far", "request").await;
-    send(&c, "machine-a/one", "machine-a/one", "request").await;
-    assert!(next_text(&mut s, QUIET).await.is_none(), "one of the three gave a line");
-    // A later request still comes through: the three were skipped, not held up.
+    assert!(next_text(&mut s, QUIET).await.is_none(), "one of the two gave a line");
+    // A later request still comes through: the two were skipped, not held up.
     send(&c, "machine-a/peer", "machine-a/two", "blocking").await;
     let v = next_text(&mut s, SOON).await.expect("no frame after the skipped ones");
     assert_eq!(v["address"], "machine-a/two", "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_send_gives_a_line_like_any_mail() {
+    let b = broker().await;
+    let c = registered(&b).await;
+    let mut s = feed(&b, "").await;
+    let id = send(&c, "machine-a/one", "machine-a/one", "request").await;
+    let v = next_text(&mut s, SOON).await.expect("no frame for a self-send");
+    assert_eq!((v["address"].as_str(), v["id"].as_str()), (Some("machine-a/one"), Some(id.as_str())), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
