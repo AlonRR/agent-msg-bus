@@ -31,6 +31,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.5.6] — 2026-12-23
+
 ### Fixed
 
 - **`/peers` and `/pending` read the message table once per request.** Each went over it once for
