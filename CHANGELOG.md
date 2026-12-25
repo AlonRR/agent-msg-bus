@@ -31,6 +31,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.5.7] — 2026-12-25
+
 ### Fixed
 
 - **A session could not read or ack its own mail where the repo address was never registered.**
