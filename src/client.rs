@@ -429,7 +429,7 @@ impl Client {
         limit: usize,
     ) -> Result<(Vec<(crate::store::Message, String)>, usize), ClientError> {
         let (own, own_total) = self.read_unread(addr, limit)?;
-        let (shared, shared_total) = self.read_unread(repo, limit)?;
+        let (shared, shared_total) = self.read_unread_shared(repo, limit)?;
         let (merged, dups) = merge_by_id(own, addr, shared, repo);
         let total = (own_total + shared_total).saturating_sub(dups);
         Ok((merged.into_iter().take(limit).collect(), total))
@@ -467,7 +467,7 @@ impl Client {
         by: &str,
     ) -> Result<Vec<(String, String)>, ClientError> {
         // The repo's unread ids first, so a failure to read it leaves nothing half done.
-        let (shared, _) = self.read_unread(repo, ACK_SCAN)?;
+        let (shared, _) = self.read_unread_shared(repo, ACK_SCAN)?;
         let repo_target = shared.iter().map(|m| m.id.as_str()).filter(|id| *id <= up_to_id).max().map(str::to_string);
         self.ack_by(addr, up_to_id, Some(by))?;
         let mut done = vec![(addr.to_string(), up_to_id.to_string())];
@@ -519,6 +519,20 @@ impl Client {
     ) -> Result<(Vec<crate::store::Message>, usize), ClientError> {
         let v = self.get(&format!("/messages?addr={}&limit={}&unread=1", urlencode(addr), limit))?;
         unread_reply(&v).map_err(ClientError::Http)
+    }
+
+    /// `read_unread` of the repo mailbox a session address also reads. A session registers only its
+    /// own address, so where nobody has registered the repo's there is no such mailbox: nothing is
+    /// unread in it. Only the broker's own answer saying so counts; any other failure is one.
+    fn read_unread_shared(
+        &self,
+        repo: &str,
+        limit: usize,
+    ) -> Result<(Vec<crate::store::Message>, usize), ClientError> {
+        match self.read_unread(repo, limit) {
+            Err(ClientError::Status(404, why)) if why.contains("no registration answers to") => Ok((Vec::new(), 0)),
+            r => r,
+        }
     }
 
     pub fn prune(

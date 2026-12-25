@@ -1398,8 +1398,12 @@ async fn messages(
         // No registration means no cursor, and a missing cursor reads as the beginning, so every
         // message the name ever matched would come back labelled unread.
         match store.unknown_mailbox_refusal(addr) {
-            Ok(Some(why)) => {
-                return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": why}))).into_response()
+            // The store's reason is about acking, so a read gives its own.
+            Ok(Some(_)) => {
+                return not_found(&format!(
+                    "no registration answers to '{addr}', so it has no reading position and nothing can be \
+                     called unread. Check the address, or `read` it without --unread for the stored log."
+                ))
             }
             Ok(None) => {}
             Err(e) => return server_error(e),

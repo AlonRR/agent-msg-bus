@@ -402,7 +402,8 @@ What a session at step 2 gets:
   one list, oldest first, so acking up to the last id shown skips nothing. Each message says which
   mailbox it is in (`mailbox :` in the text, `"mailbox"` in the JSON). `--limit` bounds the whole
   list and `total` counts both. A message in both (a drained name resolves to the repo mailbox) is
-  listed once. `read <repo address>` and `--no-repo` read one mailbox and print what they always did.
+  listed once. `read <repo address>` and `--no-repo` read one mailbox and print what they always did. A
+  repo address nobody has registered is an empty mailbox to both `read --unread` and `ack` here.
 - **`ack <session address> <id>` acks each mailbox as far as the id reaches**: the session's own up to
   `<id>`, and the repo's only up to the newest unread message in it at or before `<id>`, or not at
   all if there is none. The repo cursor is shared, so it is never moved past mail this session was

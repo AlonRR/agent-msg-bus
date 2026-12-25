@@ -31,6 +31,15 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A session could not read or ack its own mail where the repo address was never registered.**
+  `read --unread` and `ack` of a session address also ask for the repo's shared mailbox, and its 404
+  failed the whole command. A session registers only its own address, so this was any repo whose
+  shared address nobody had used. The client now takes that answer as an empty mailbox; an
+  unregistered session address is still refused.
+- **`read --unread` of an unregistered address no longer says "Refusing to ack".**
+
 ## [0.5.6] — 2026-12-23
 
 ### Fixed

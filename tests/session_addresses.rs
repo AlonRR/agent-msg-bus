@@ -160,6 +160,12 @@ async fn send(rig: &Rig, to: &'static str, subject: &'static str) -> String {
     blocking(move || c.send(SENDER, to, "fyi", subject, "b", "").unwrap()).await
 }
 
+/// One mailbox registered, and nobody else's.
+async fn register(rig: &Rig, addr: &'static str) {
+    let c = Client::new(&rig.base, TOKEN);
+    blocking(move || c.register(addr, "", "machine-a", "thing", "/x", 1).unwrap()).await;
+}
+
 /// Both mailboxes registered, as a session that has joined its repo leaves them.
 async fn register_both(rig: &Rig) {
     let c = Client::new(&rig.base, TOKEN);
@@ -396,6 +402,45 @@ async fn ack_no_repo_and_ack_below_the_gate_touch_one_mailbox() {
     let (ok, _, _) = run(&old, &["ack", SESSION, &own]).await;
     assert!(ok);
     assert_eq!(unread_in(&old, REPO).await, 1, "an ack below the gate reached the repo mailbox");
+}
+
+/// A session registers its own address and never the repo's, so in a folder where nobody has
+/// registered the repo address its mailbox does not exist. That is an empty mailbox, not a failure:
+/// the session still reads and acks its own mail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_reads_and_acks_its_mail_when_the_repo_address_was_never_registered() {
+    let r = rig(NEW).await;
+    register(&r, SESSION).await;
+    let own = send(&r, SESSION, "own").await;
+
+    let (ok, out, err) = run(&r, &["read", SESSION, "--unread", "--json"]).await;
+    assert!(ok, "the read failed: {err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["total"], 1, "{v}");
+    assert_eq!(v["messages"][0]["mailbox"], SESSION, "{v}");
+    let (ok, out, err) = run(&r, &["read", SESSION, "--unread"]).await;
+    assert!(ok && out.contains("1 unread"), "{out}{err}");
+
+    let (ok, out, err) = run(&r, &["ack", SESSION, &own]).await;
+    assert!(ok, "the ack failed: {err}");
+    assert!(!out.contains(&format!("acked {REPO} up to")), "a mailbox that does not exist was acked: {out}");
+    assert_eq!(unread_in(&r, SESSION).await, 0);
+}
+
+/// Only the repo mailbox may be missing. A session address nobody registered is still refused, by
+/// its own name, whichever mailbox is asked first, and a read does not talk about acking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_address_nobody_registered_is_still_refused_by_name() {
+    let r = rig(NEW).await;
+    register(&r, REPO).await;
+    let own = send(&r, REPO, "shared").await;
+    for args in [vec!["read", SESSION, "--unread"], vec!["ack", SESSION, &own]] {
+        let (ok, out, err) = run(&r, &args).await;
+        assert!(!ok, "{args:?} succeeded: {out}");
+        assert!(err.contains(&format!("no registration answers to '{SESSION}'")), "{args:?}: {err}");
+        assert_eq!(err.contains("Refusing to ack"), args[0] == "ack", "{args:?}: {err}");
+    }
+    assert_eq!(unread_in(&r, REPO).await, 1, "a refused ack moved the shared cursor");
 }
 
 // ---- ack names who acked -------------------------------------------------------------------------
