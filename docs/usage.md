@@ -529,8 +529,9 @@ A plain `send` that gets no answer from the broker (no connection, or nothing wi
 saved on this machine and delivered when the broker is back. It exits 0 and prints `held-<key>` in
 place of a message id, and says on stderr that the message is saved and not delivered. It exits 0 so
 that a script does not send it again with a new key, which would post it twice. `--no-hold` fails
-with exit 1 instead and saves nothing. A broker that answers, whatever it answers, is never a reason
-to hold.
+with exit 1 instead and saves nothing, as does `AMB_NO_HOLD=1` in the environment, which an older
+client ignores. A broker that answers, whatever it answers, is never a reason to hold, and neither is a
+TLS certificate that is not trusted.
 
 The end and match messages of `job run` and `job watch` are held the same way, the end message after
 the 15 minutes of retries it gets anyway.
@@ -546,7 +547,7 @@ never sent unsigned in its place), `--at` and `--in`, `remind`, `--replaces`, `w
   A send that cannot be held (signed, `--replaces`, `--no-hold`) then fails instead.
 - **Not twice.** A held message carries a repeat key from the first attempt, so one that had reached
   the broker before the answer was lost is not stored again. A broker that ignores repeat keys cannot
-  promise that: once a reply from it has shown it, a send that times out is not held and exits 1.
+  promise that: once a reply from it has shown it, a send that times out or loses its answer is not held and exits 1.
 - **The line added.** The held copy ends with a line saying when it was written and that it was held
   because the bus was down, so an old request does not read as fresh. With your own `--key` nothing
   is added: the content stays as you wrote it.

@@ -35,7 +35,8 @@ explicitly not part of it and can change in a patch.
 
 - **A local outbox.** A plain `send`, and a job's end and match messages, are saved on the machine
   when the broker cannot be reached, and delivered in order when it is back, by the relay or by the
-  next `send`. `send` then exits 0 and prints `held-<key>`; `send --no-hold` keeps the old exit 1.
+  next `send`. `send` then exits 0 and prints `held-<key>`; `send --no-hold` (or `AMB_NO_HOLD=1`,
+  which `scripts/broker-roundtrip.sh` sets) keeps the old exit 1.
   `agent-msg-bus outbox` lists what is held or was refused, and `outbox drop <id>` removes one.
   Signed sends, timers, reminders and replacements are not held. The broker is unchanged.
 

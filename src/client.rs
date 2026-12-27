@@ -26,23 +26,32 @@ pub enum ClientError {
     /// No answer within the deadline. Kept apart from `Http` because a timed-out request may still
     /// have taken effect at the broker, which a refusal or a dead connection has not.
     Timeout(Duration),
-    /// The broker was not reached: no name, no connection, or the connection broke before the reply
-    /// was read. Kept apart from `Http`, which also carries answers this client cannot use.
+    /// The broker was not reached: no name, or no connection. Kept apart from `Http`, which also
+    /// carries answers this client cannot use, and a certificate that is not trusted, which is a
+    /// setting to fix and not an outage.
     Unreached(String),
+    /// The connection broke after it was made and before the whole reply was read, so like a
+    /// timeout the request may still have taken effect.
+    Lost(String),
 }
 
 impl ClientError {
     /// No answer from the broker at all, as against an answer that says no. Only this is what
     /// `crate::outbox` holds a message for.
     pub fn unreached(&self) -> bool {
-        matches!(self, ClientError::Unreached(_) | ClientError::Timeout(_))
+        matches!(self, ClientError::Unreached(_)) || self.maybe_stored()
+    }
+
+    /// No answer, but the broker may have had the request.
+    pub fn maybe_stored(&self) -> bool {
+        matches!(self, ClientError::Lost(_) | ClientError::Timeout(_))
     }
 }
 
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientError::Http(e) | ClientError::Unreached(e) => write!(f, "{e}"),
+            ClientError::Http(e) | ClientError::Unreached(e) | ClientError::Lost(e) => write!(f, "{e}"),
             // The status and the server's own reason are both surfaced. A rejected token must never
             // look like an idle bus - that indistinguishability is what let the old system sit
             // broken for five days.
@@ -218,7 +227,7 @@ impl Client {
                 if is_timeout(&e) {
                     ClientError::Timeout(self.timeout)
                 } else if matches!(e.kind(), K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe) {
-                    ClientError::Unreached(e.to_string())
+                    ClientError::Lost(e.to_string())
                 } else {
                     ClientError::Http(e.to_string())
                 }
@@ -231,9 +240,14 @@ impl Client {
                     Err(ClientError::Timeout(self.timeout))
                 } else {
                     use ureq::ErrorKind as K;
-                    let lost = matches!(t.kind(), K::Dns | K::ConnectionFailed | K::Io);
-                    let why = crate::tls::with_hint(t.to_string());
-                    Err(if lost { ClientError::Unreached(why) } else { ClientError::Http(why) })
+                    let why = t.to_string();
+                    let untrusted = crate::tls::hint(&why).is_some();
+                    let why = crate::tls::with_hint(why);
+                    Err(match t.kind() {
+                        K::Dns | K::ConnectionFailed if !untrusted => ClientError::Unreached(why),
+                        K::Io if !untrusted => ClientError::Lost(why),
+                        _ => ClientError::Http(why),
+                    })
                 }
             }
         }

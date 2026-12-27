@@ -285,7 +285,8 @@ enum Cmd {
         key: Option<String>,
         /// Fail, with exit 1, when the broker cannot be reached, and save nothing. Without it a
         /// plain send is then held on this machine: exit 0, `held-<key>` on stdout.
-        #[arg(long)]
+        /// Env: AMB_NO_HOLD (1 or true), which an older client ignores, so a script can set it.
+        #[arg(long, env = "AMB_NO_HOLD", value_parser = clap::builder::BoolishValueParser::new())]
         no_hold: bool,
     },
     /// Take back a message its recipient has not acked, so it is never delivered.

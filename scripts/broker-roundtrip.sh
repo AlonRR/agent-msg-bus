@@ -33,6 +33,10 @@ TMO=${AMB_RT_TIMEOUT:-20}
 A="$MACHINE/amb-selftest-a" B="$MACHINE/amb-selftest-b"
 NONCE="roundtrip-$(date +%s)-$RANDOM$RANDOM"
 
+# A send the broker does not take must fail the round trip, not be saved in this machine's outbox.
+# The environment, not the flag: an older client ignores it and would reject `--no-hold`.
+export AMB_NO_HOLD=1
+
 cli() { timeout "$TMO" "$CLI" "$@" 2>&1; }
 cleanup() { cli forget "$A" > /dev/null; cli forget "$B" > /dev/null; }
 fail() { # fail <step> <reason>

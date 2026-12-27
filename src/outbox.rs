@@ -209,9 +209,9 @@ impl Outbox {
                 self.learn_keys(&v);
                 Attempt::Sent(v)
             }
-            // A broker that ignores keys may have stored a send that timed out, and would store
-            // the held copy as well.
-            Err(e @ ClientError::Timeout(_)) if self.keyless() => Attempt::Fail(ClientError::Http(format!(
+            // A broker that ignores keys may have stored a send whose answer never came, and would
+            // store the held copy as well.
+            Err(e) if e.maybe_stored() && self.keyless() => Attempt::Fail(ClientError::Http(format!(
                 "{e}. Not held: this broker takes no repeat key, so a second send could store a \
                  second copy; check whether it arrived before sending it again"
             ))),

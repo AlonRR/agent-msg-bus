@@ -35,6 +35,8 @@ const STORE_THEN_STALL: u8 = 1;
 const UNAVAILABLE: u8 = 2;
 /// `/send`'s answer says nothing about the key, as from a broker that ignores keys.
 const NO_KEYS: u8 = 3;
+/// `/send` is carried out and the connection breaks in the middle of the answer.
+const STORE_THEN_CUT: u8 = 4;
 
 struct Rig {
     dir: PathBuf,
@@ -70,6 +72,14 @@ async fn front(mode: Arc<AtomicU8>, req: Request, next: Next) -> Response {
         STORE_THEN_STALL if send => {
             let _stored = next.run(req).await;
             std::future::pending().await
+        }
+        STORE_THEN_CUT if send => {
+            let _stored = next.run(req).await;
+            let cut = futures_util::stream::iter([
+                Ok(axum::body::Bytes::from_static(b"{\"id\":")),
+                Err(std::io::Error::other("cut")),
+            ]);
+            Response::new(axum::body::Body::from_stream(cut))
         }
         NO_KEYS if send => {
             let r = next.run(req).await;
@@ -432,6 +442,36 @@ async fn two_deliverers_at_once_deliver_each_message_once() {
     assert_eq!(&got[..8], &want[..], "held mail first, in order: {got:?}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn while_another_process_holds_the_lock_a_send_queues_behind_and_delivers_nothing() {
+    let r = rig();
+    let port = free_port();
+    assert_held(&send(&r, &url(port), "one", &[]).await);
+    let base = serve(&r, port).await;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(outbox(&r).join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    assert_held(&send(&r, &base, "two", &[]).await);
+    assert!(subjects(&r, TO).is_empty(), "delivered past the lock: {:?}", subjects(&r, TO));
+    drop(lock);
+    assert!(send(&r, &base, "three", &[]).await.status.success());
+    assert_eq!(subjects(&r, TO), ["one", "two", "three"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn amb_no_hold_in_the_environment_is_no_hold() {
+    let r = rig();
+    let mut c = command(&r.home, &url(free_port()), &["send", "--from", FROM, "--to", TO, "--subject", "s"]);
+    c.env("AMB_NO_HOLD", "1");
+    let o = run(c).await;
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(!outbox(&r).exists());
+}
+
 // ---- a broker that ignores keys ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -444,6 +484,12 @@ async fn a_broker_that_ignores_keys_takes_plain_sends_and_is_not_resent_to_after
     // Now known to ignore keys: after a timeout a second send could store a second copy.
     r.mode.store(STORE_THEN_STALL, Ordering::SeqCst);
     let o = send(&r, &base, "two", &[]).await;
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("repeat key"), "{}", err(&o));
+    assert!(files(&outbox(&r)).is_empty());
+    // So may one whose answer was cut off.
+    r.mode.store(STORE_THEN_CUT, Ordering::SeqCst);
+    let o = send(&r, &base, "cut", &[]).await;
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(err(&o).contains("repeat key"), "{}", err(&o));
     assert!(files(&outbox(&r)).is_empty());

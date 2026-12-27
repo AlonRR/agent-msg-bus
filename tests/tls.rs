@@ -287,3 +287,26 @@ async fn without_the_root_both_legs_fail_and_name_the_setting_that_fixes_it() {
         "the relay's TLS failure does not name ca_file: {err}"
     );
 }
+
+/// A certificate that is not trusted is a setting to fix, not an outage: a send fails, where
+/// holding it would report success for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_through_an_untrusted_front_fails_and_is_not_held() {
+    let front = start().await;
+    let home = front.ca_file.with_file_name("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_agent-msg-bus"));
+    c.args(["--url", &front.base, "--token", TOKEN, "send", "--from", "test/a", "--to", "test/b", "--subject", "s"])
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env_remove("AMB_URL")
+        .env_remove("AMB_TOKEN")
+        .env_remove("AMB_CA_FILE")
+        .env_remove("AMB_SIGN_KEY")
+        .env_remove("AMB_NO_HOLD");
+    let o = blocking(move || c.output().unwrap()).await;
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(said.contains("ca_file"), "{said}");
+    assert!(!home.join(".agent-msg-bus").join("outbox").exists());
+}
