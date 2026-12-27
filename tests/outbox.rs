@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -379,6 +379,59 @@ async fn held_mail_goes_only_to_the_broker_it_was_written_for() {
     assert_eq!(files(&outbox(&r)).len(), 1);
 }
 
+struct Kill(Child);
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn relay(r: &Rig, base: &str) -> Kill {
+    let listen = format!("127.0.0.1:{}", free_port());
+    let mut c = command(&r.home, base, &["relay", "--listen", &listen]);
+    c.env("AMB_OUTBOX_EVERY_MS", "200").stdout(Stdio::null()).stderr(Stdio::null());
+    Kill(c.spawn().unwrap())
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < end, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_delivers_held_mail_when_the_broker_is_back() {
+    let r = rig();
+    let port = free_port();
+    let _relay = relay(&r, &url(port));
+    assert_held(&send(&r, &url(port), "one", &[]).await);
+    serve(&r, port).await;
+    until("the relay delivers", || subjects(&r, TO) == ["one"] && files(&outbox(&r)).is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_deliverers_at_once_deliver_each_message_once() {
+    let r = rig();
+    let port = free_port();
+    let want: Vec<String> = (0..8).map(|i| format!("held {i}")).collect();
+    for s in &want {
+        assert_held(&send(&r, &url(port), s, &[]).await);
+    }
+    // What a holder that crashed leaves behind: the file, with no lock on it.
+    std::fs::write(outbox(&r).join("lock"), "").unwrap();
+    let base = serve(&r, port).await;
+    let _relays = [relay(&r, &base), relay(&r, &base)];
+    let (a, b) = tokio::join!(send(&r, &base, "new a", &[]), send(&r, &base, "new b", &[]));
+    assert!(a.status.success() && b.status.success(), "{} {}", err(&a), err(&b));
+    until("the outbox empties", || files(&outbox(&r)).is_empty()).await;
+    let got = subjects(&r, TO);
+    assert_eq!(got.len(), 10, "{got:?}");
+    assert_eq!(&got[..8], &want[..], "held mail first, in order: {got:?}");
+}
+
 // ---- a broker that ignores keys ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -430,4 +483,47 @@ async fn held_files_are_readable_by_the_user_only() {
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&outbox(&r)), 0o700);
     assert_eq!(mode(&files(&outbox(&r))[0]), 0o600);
+}
+
+// ---- job ----
+
+async fn job(r: &Rig, base: &str, extra: &[&str]) -> Output {
+    let mut args = vec!["job", "run", "--to", TO, "--from", FROM];
+    args.extend_from_slice(extra);
+    args.push("--");
+    args.extend_from_slice(if cfg!(windows) {
+        &["cmd", "/C", "echo one& exit /b 3"]
+    } else {
+        &["sh", "-c", "echo one; exit 3"]
+    });
+    let mut c = command(&r.home, base, &args);
+    // Long enough for one retry, a refused connection on Windows taking 2 s of itself.
+    c.env("AMB_JOB_RETRY_MS", "6000");
+    run(c).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jobs_match_and_end_messages_are_held_and_delivered_in_order() {
+    let r = rig();
+    let port = free_port();
+    let o = job(&r, &url(port), &["--match", "one", "--every", "1m"]).await;
+    assert_eq!(o.status.code(), Some(3), "the command's own code, the report being saved: {}", err(&o));
+    assert!(err(&o).contains("trying again"), "the retry comes first: {}", err(&o));
+    assert!(err(&o).contains("held-"), "{}", err(&o));
+    assert_eq!(files(&outbox(&r)).len(), 2, "{}", err(&o));
+    let base = serve(&r, port).await;
+    assert!(send(&r, &base, "after the job", &[]).await.status.success());
+    let got = subjects(&r, TO);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got[0].contains("matched") && got[1].contains("exit"), "{got:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jobs_timed_out_end_that_was_stored_arrives_once() {
+    let r = rig();
+    let base = serve(&r, free_port()).await;
+    r.mode.store(STORE_THEN_STALL, Ordering::SeqCst);
+    let o = job(&r, &base, &[]).await;
+    assert_eq!(o.status.code(), Some(3), "{}", err(&o));
+    assert_eq!(mail(&r, TO).len(), 1, "every retry carried the same key: {}", err(&o));
 }

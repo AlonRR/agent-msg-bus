@@ -284,6 +284,10 @@ pub struct RunOpts {
 /// Sends one message, returning its id or why it failed.
 pub type SendFn<'a> = &'a dyn Fn(&str, &str) -> Result<String, String>;
 
+/// Saves a message `SendFn` could not send, to be delivered later, and returns what it is held as.
+/// `None`: it is not one to hold, so it fails as a message that could not be sent.
+pub type HoldFn<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
+
 enum Ev {
     Line(String),
     Eof,
@@ -304,6 +308,7 @@ fn indented(lines: &[String]) -> String {
 struct Report<'a> {
     o: &'a RunOpts,
     send: SendFn<'a>,
+    hold: Option<HoldFn<'a>>,
     t0: Instant,
     tail: VecDeque<String>,
     batcher: Option<Batcher>,
@@ -327,6 +332,7 @@ impl<'a> Report<'a> {
         Report {
             o,
             send,
+            hold: None,
             t0: Instant::now(),
             tail: VecDeque::new(),
             batcher: o.every.as_ref().map(|(every, _)| Batcher::new(*every)),
@@ -392,8 +398,13 @@ impl<'a> Report<'a> {
             self.via
         );
         if let Err(e) = (self.send)(&subject, &body) {
-            eprintln!("agent-msg-bus: job: could not report a match ({e}); it will go with a later message");
-            b.restore(batch, now);
+            match self.hold.and_then(|hold| hold(&subject, &body)) {
+                Some(held) => eprintln!("agent-msg-bus: job: could not report a match ({e}); saved, not delivered, as {held}"),
+                None => {
+                    eprintln!("agent-msg-bus: job: could not report a match ({e}); it will go with a later message");
+                    b.restore(batch, now);
+                }
+            }
         }
     }
 
@@ -423,20 +434,30 @@ impl<'a> Report<'a> {
                 eprintln!("agent-msg-bus: job: reported the end as {id}");
                 code
             }
-            Err(e) => {
-                eprintln!("agent-msg-bus: job: could not report the end ({e}). The message was:\n{subject}\n\n{body}");
-                EXIT_UNSENT
-            }
+            Err(e) => match self.hold.and_then(|hold| hold(subject, body)) {
+                Some(held) => {
+                    eprintln!(
+                        "agent-msg-bus: job: could not report the end ({e}); saved, not delivered, as {held}. It \
+                         will go when the bus is back."
+                    );
+                    code
+                }
+                None => {
+                    eprintln!("agent-msg-bus: job: could not report the end ({e}). The message was:\n{subject}\n\n{body}");
+                    EXIT_UNSENT
+                }
+            },
         }
     }
 }
 
 /// Runs the command and reports on it. Returns the exit code for `job run`.
-pub fn run(o: &RunOpts, send: SendFn) -> i32 {
+pub fn run<'a>(o: &'a RunOpts, send: SendFn<'a>, hold: HoldFn<'a>) -> i32 {
     let started = SystemTime::now();
     let cmdline = o.command.join(" ");
     let tail_of = ("of output, stdout and stderr together".to_string(), "No output.".to_string());
     let mut r = Report::new(o, send, format!("Command: {cmdline}"), "job run", Some(tail_of));
+    r.hold = Some(hold);
     let mut child = match Command::new(&o.command[0])
         .args(&o.command[1..])
         .stdin(Stdio::null())
@@ -749,7 +770,13 @@ mod win {
 
 /// Watches a process, a file, or both, and reports as `job run` does. Ends when the process
 /// does; watching only a file runs until stopped and sends only matches. Returns the exit code.
-pub fn watch(o: &RunOpts, pid: Option<u32>, file: Option<&std::path::Path>, send: SendFn) -> i32 {
+pub fn watch<'a>(
+    o: &'a RunOpts,
+    pid: Option<u32>,
+    file: Option<&std::path::Path>,
+    send: SendFn<'a>,
+    hold: HoldFn<'a>,
+) -> i32 {
     let started = SystemTime::now();
     let waiter = match pid.map(wait_for) {
         Some(Ok(w)) => Some(w),
@@ -777,6 +804,7 @@ pub fn watch(o: &RunOpts, pid: Option<u32>, file: Option<&std::path::Path>, send
         (format!("added to {}", f.display()), format!("Nothing was added to {} while it was watched.", f.display()))
     });
     let mut r = Report::new(o, send, format!("Watching: {what}"), "job watch", tail_of);
+    r.hold = Some(hold);
     let (tx, rx) = mpsc::channel::<Ev>();
     if let Some(w) = waiter {
         let tx = tx.clone();

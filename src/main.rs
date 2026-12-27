@@ -750,16 +750,59 @@ fn job_run(
             JobTarget::Run(command) => command.to_vec(),
             JobTarget::Watch { .. } => Vec::new(),
         },
-        retry_for: job::RETRY_FOR,
+        // `AMB_JOB_RETRY_MS` shortens the retries for tests.
+        retry_for: std::env::var("AMB_JOB_RETRY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(job::RETRY_FOR, std::time::Duration::from_millis),
     };
     // No sender advisory: `<machine>/job` is never registered, by design, so it would warn on
     // every message, and nothing reads replies to it.
+    // Each message keeps one repeat key over its retries and into the outbox, so one the broker
+    // stored before the answer was lost is not stored again.
+    let outbox = Outbox::new(&url);
+    let c = send_client(&url, &token, &ca_file);
+    // The message last tried, and whether its failure was one to hold it for.
+    let last: std::cell::RefCell<Option<(Draft, bool)>> = Default::default();
     let send = |subject: &str, body: &str| {
-        c.send(&from, to, "job", subject, body, "").map_err(|e| e.to_string())
+        let d = match last.borrow().as_ref() {
+            Some((d, _)) if d.subject == subject && d.body == body => d.clone(),
+            _ => Draft {
+                from: from.clone(),
+                to: to.to_string(),
+                kind: "job".to_string(),
+                subject: subject.to_string(),
+                body: body.to_string(),
+                reply_to: String::new(),
+                receipt: false,
+                key: outbox::new_key(),
+                own_key: false,
+            },
+        };
+        let (result, holdable) = match outbox.attempt(&c, &d) {
+            Attempt::Sent(v) => (
+                agent_msg_bus::client::sent_id(to, false, false, &v).map_err(|e| e.to_string()),
+                false,
+            ),
+            Attempt::Hold(why) => (Err(why), true),
+            Attempt::Fail(e) => (Err(e.to_string()), false),
+        };
+        *last.borrow_mut() = Some((d, holdable));
+        result
+    };
+    let hold = |subject: &str, body: &str| match last.borrow().as_ref() {
+        Some((d, true)) if d.subject == subject && d.body == body => match outbox.hold(d) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                eprintln!("agent-msg-bus: job: could not save the message either: {e}");
+                None
+            }
+        },
+        _ => None,
     };
     match target {
-        JobTarget::Run(_) => job::run(&opts, &send),
-        JobTarget::Watch { pid, file } => job::watch(&opts, pid, file, &send),
+        JobTarget::Run(_) => job::run(&opts, &send, &hold),
+        JobTarget::Watch { pid, file } => job::watch(&opts, pid, file, &send, &hold),
     }
 }
 
@@ -1635,6 +1678,8 @@ async fn relay(listen: &str, broker: &str, token: &str, ca_file: &str) {
         tls,
     };
 
+    deliver_outbox(broker, token, ca_file);
+
     // A successor started by a relay that is replacing itself retries the bind: the old relay drops
     // its listener just before starting it, and the port may take a moment to come free.
     let successor = std::env::var("AMB_RELAY_SUCCESSOR").map(|v| v == "1").unwrap_or(false);
@@ -1721,6 +1766,21 @@ async fn relay(listen: &str, broker: &str, token: &str, ca_file: &str) {
             }
         };
     }
+}
+
+/// The relay's half of the outbox: while anything is held, try to deliver it every
+/// `outbox::relay_every`. A send on this machine does the same, so nothing depends on this.
+fn deliver_outbox(broker: &str, token: &str, ca_file: &str) {
+    let client = Arc::new(send_client(broker, token, ca_file));
+    let url = broker.to_string();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(outbox::relay_every()).await;
+            let (c, o) = (client.clone(), Outbox::new(&url));
+            // Blocking HTTP, so off the runtime's threads. A panic in it ends that run only.
+            let _ = tokio::task::spawn_blocking(move || o.drain(&c)).await;
+        }
+    });
 }
 
 /// Bind the relay's port, retrying on "in use" for up to `wait` when given one.
