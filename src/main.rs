@@ -1779,7 +1779,10 @@ fn deliver_outbox(broker: &str, token: &str, ca_file: &str) {
             tokio::time::sleep(outbox::relay_every()).await;
             let (c, o) = (client.clone(), Outbox::new(&url));
             // Blocking HTTP, so off the runtime's threads. A panic in it ends that run only.
-            let _ = tokio::task::spawn_blocking(move || o.drain(&c)).await;
+            // The one outcome no send will report while none is made: said in the relay's log.
+            if let Ok(outbox::Drained::Unauthorized(why)) = tokio::task::spawn_blocking(move || o.drain(&c)).await {
+                eprintln!("agent-msg-bus: outbox: held mail is kept, the token was refused: HTTP 401: {why}");
+            }
         }
     });
 }
@@ -2070,8 +2073,8 @@ fn outbox_command(cmd: Option<&OutboxCmd>) {
         }
         return;
     }
-    let (held, refused) = Outbox::list();
-    if held.is_empty() && refused.is_empty() {
+    let outbox::Listing { held, refused, unreadable } = Outbox::list();
+    if held.is_empty() && refused.is_empty() && unreadable.is_empty() {
         println!("nothing held on this machine");
     }
     for (state, list) in [("held", held), ("refused", refused)] {
@@ -2082,6 +2085,9 @@ fn outbox_command(cmd: Option<&OutboxCmd>) {
                 println!("         {why}");
             }
         }
+    }
+    for (name, why) in unreadable {
+        println!("unreadable  {name}: {why}");
     }
 }
 
@@ -2181,9 +2187,15 @@ fn run_client(cli: &Cli) {
             } else {
                 "this kind of send is never held: send it again when the bus is back"
             };
-            if let outbox::Drained::Down(why) = outbox.drain(&plain) {
-                eprintln!("agent-msg-bus: {why}; {never}");
-                std::process::exit(1);
+            match outbox.drain(&plain) {
+                outbox::Drained::Down(why) => {
+                    eprintln!("agent-msg-bus: {why}; {never}");
+                    std::process::exit(1);
+                }
+                outbox::Drained::Unauthorized(body) => {
+                    fail(&agent_msg_bus::client::ClientError::Status(401, body).to_string())
+                }
+                _ => {}
             }
             if at.is_none() && in_.is_none() && outbox.waiting_from(from) {
                 eprintln!("agent-msg-bus: not sent: held mail from {from} is still waiting to go first; {never}");

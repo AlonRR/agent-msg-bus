@@ -84,10 +84,12 @@ pub enum Drained {
     Done,
     /// Another process is delivering.
     Busy,
-    /// The broker answered that it cannot take mail just now (429, 5xx).
+    /// The broker answered that it cannot take mail just now (429, a 5xx that is no gateway's).
     Later,
     /// The broker was not reached: making another request would only spend another deadline.
     Down(String),
+    /// The broker refused the token (401): that says nothing about any message, so all are kept.
+    Unauthorized(String),
 }
 
 /// What became of one holdable send.
@@ -102,6 +104,14 @@ pub enum Attempt {
 
 /// Messages with the file name each is under.
 pub type Named = Vec<(String, Held)>;
+
+/// What `outbox` shows.
+pub struct Listing {
+    pub held: Named,
+    pub refused: Named,
+    /// Files that hold no message this build can read, by name, with the reason. Never delivered.
+    pub unreadable: Vec<(String, String)>,
+}
 
 /// The outbox as one broker sees it.
 pub struct Outbox {
@@ -120,7 +130,8 @@ impl Outbox {
         self.dir.join("refused")
     }
 
-    /// The held files for this broker, oldest first. A file that cannot be read is skipped.
+    /// The held files for this broker, oldest first. A file that cannot be read is skipped, and
+    /// `list` shows it.
     fn waiting(&self) -> Vec<(PathBuf, Held)> {
         read_dir(&self.dir).into_iter().filter(|(_, h)| h.url == self.url).collect()
     }
@@ -130,19 +141,29 @@ impl Outbox {
         self.waiting().iter().any(|(_, h)| h.draft.from == from)
     }
 
-    /// Every held message, then every refused one, for `outbox` to show.
-    pub fn list() -> (Named, Named) {
+    /// Everything in this machine's outbox, for every broker.
+    pub fn list() -> Listing {
         let o = Outbox::new("");
-        let named = |v: Vec<(PathBuf, Held)>| v.into_iter().map(|(p, h)| (stem(&p), h)).collect();
-        (named(read_dir(&o.dir)), named(read_dir(&o.refused_dir())))
+        let mut listing = Listing { held: Vec::new(), refused: Vec::new(), unreadable: Vec::new() };
+        for (dir, list) in [(o.dir.clone(), &mut listing.held), (o.refused_dir(), &mut listing.refused)] {
+            for (path, read) in entries(&dir) {
+                match read {
+                    Ok(h) => list.push((stem(&path), h)),
+                    Err(why) => listing.unreadable.push((file_name(&path), why)),
+                }
+            }
+        }
+        listing
     }
 
-    /// Remove the held or refused message `id`: what `send` printed, its key, or its file's name.
+    /// Remove the message `id`: what `send` printed, its key, or its file's name, which is all an
+    /// unreadable one has.
     pub fn drop_one(id: &str) -> Result<bool, String> {
         let o = Outbox::new("");
         let mut found = false;
-        for (path, h) in read_dir(&o.dir).into_iter().chain(read_dir(&o.refused_dir())) {
-            if id == stem(&path) || id == h.draft.key || id.strip_prefix("held-") == Some(h.draft.key.as_str()) {
+        for (path, read) in entries(&o.dir).into_iter().chain(entries(&o.refused_dir())) {
+            let by_key = read.is_ok_and(|h| id == h.draft.key || id.strip_prefix("held-") == Some(h.draft.key.as_str()));
+            if by_key || id == stem(&path) || id == file_name(&path) {
                 std::fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
                 found = true;
             }
@@ -188,8 +209,11 @@ impl Outbox {
 
     /// Make one holdable send, behind whatever is already held. `client` must hold no signing key.
     pub fn attempt(&self, client: &Client, d: &Draft) -> Attempt {
-        if let Drained::Down(why) = self.drain(client) {
-            return Attempt::Hold(why);
+        match self.drain(client) {
+            Drained::Down(why) => return Attempt::Hold(why),
+            // Held behind the others it would report success for as long as the token is wrong.
+            Drained::Unauthorized(body) => return Attempt::Fail(ClientError::Status(401, body)),
+            Drained::Done | Drained::Busy | Drained::Later => {}
         }
         if self.waiting_from(&d.from) {
             return Attempt::Hold(format!("earlier mail from {} is still waiting to go first", d.from));
@@ -303,6 +327,7 @@ impl Outbox {
             Err(ClientError::Status(409, b)) if !d.own_key && b.contains("this key was already used") => {
                 return remove(path).map(|_| true);
             }
+            Err(ClientError::Status(401, b)) => return Err(Drained::Unauthorized(b)),
             Err(e) if e.unreached() => return Err(Drained::Down(e.to_string())),
             Err(ClientError::Status(c, _)) if c == 429 || c >= 500 => return Err(Drained::Later),
             Err(e) => e.to_string(),
@@ -326,6 +351,7 @@ impl Outbox {
         let key = format!("refused-{}", stem(path));
         match client.send_reply(&d.from, &d.from, "fyi", &subject, &body, "", false, Some(&key)) {
             Ok(_) => {}
+            Err(ClientError::Status(401, b)) => return Err(Drained::Unauthorized(b)),
             Err(e) if e.unreached() => return Err(Drained::Down(e.to_string())),
             Err(ClientError::Status(c, _)) if c == 429 || c >= 500 => return Err(Drained::Later),
             Err(e) => eprintln!("agent-msg-bus: outbox: {} could not be told: {e}", d.from),
@@ -360,10 +386,14 @@ fn stem(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// The messages in `dir`, in name order.
-fn read_dir(dir: &Path) -> Vec<(PathBuf, Held)> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<PathBuf> = entries
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Every message file in `dir`, in name order, with its message or why it has none.
+fn entries(dir: &Path) -> Vec<(PathBuf, Result<Held, String>)> {
+    let Ok(found) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> = found
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
@@ -371,9 +401,18 @@ fn read_dir(dir: &Path) -> Vec<(PathBuf, Held)> {
     paths.sort();
     paths
         .into_iter()
-        .filter_map(|p| Some((serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?, p)))
-        .map(|(h, p)| (p, h))
+        .filter_map(|p| match std::fs::read(&p) {
+            // Delivered or dropped since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some((p, Err(e.to_string()))),
+            Ok(bytes) => Some((p, serde_json::from_slice(&bytes).map_err(|e| e.to_string()))),
+        })
         .collect()
+}
+
+/// The messages in `dir` that can be read, in name order.
+fn read_dir(dir: &Path) -> Vec<(PathBuf, Held)> {
+    entries(dir).into_iter().filter_map(|(p, read)| Some((p, read.ok()?))).collect()
 }
 
 fn private_dir(dir: &Path) -> std::io::Result<()> {

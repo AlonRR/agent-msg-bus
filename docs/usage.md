@@ -530,8 +530,9 @@ saved on this machine and delivered when the broker is back. It exits 0 and prin
 place of a message id, and says on stderr that the message is saved and not delivered. It exits 0 so
 that a script does not send it again with a new key, which would post it twice. `--no-hold` fails
 with exit 1 instead and saves nothing, as does `AMB_NO_HOLD=1` in the environment, which an older
-client ignores. A broker that answers, whatever it answers, is never a reason to hold, and neither is a
-TLS certificate that is not trusted.
+client ignores. A 502, 503 or 504 counts as no answer: it is a gateway in front of the broker saying
+the broker is not there. Any other answer is never a reason to hold, 500 and 429 included, and neither
+is a TLS certificate that is not trusted.
 
 The end and match messages of `job run` and `job watch` are held the same way, the end message after
 the 15 minutes of retries it gets anyway.
@@ -547,20 +548,22 @@ never sent unsigned in its place), `--at` and `--in`, `remind`, `--replaces`, `w
   A send that cannot be held (signed, `--replaces`, `--no-hold`) then fails instead.
 - **Not twice.** A held message carries a repeat key from the first attempt, so one that had reached
   the broker before the answer was lost is not stored again. A broker that ignores repeat keys cannot
-  promise that: once a reply from it has shown it, a send that times out or loses its answer is not held and exits 1.
+  promise that: once a reply from it has shown it, a send that times out, loses its answer or gets a gateway's
+  502, 503 or 504 is not held and exits 1.
 - **The line added.** The held copy ends with a line saying when it was written and that it was held
   because the bus was down, so an old request does not read as fresh. With your own `--key` nothing
   is added: the content stays as you wrote it.
-- **If the broker refuses it** at delivery (anything but no answer, 429 or 5xx, which keep it for
-  later), the message is set aside and the sender gets an `fyi` from its own address with the reason,
-  the recipient and the subject. Delivery uses the token of whoever delivers, so a wrong or changed
-  token is such a refusal too.
-- **Behind a TLS front**, a broker that has stopped answering may show as the front's 502 or 504.
-  Those are answers, so `send` fails as before and holds nothing.
+- **If the broker refuses it** at delivery, the message is set aside and the sender gets an `fyi`
+  from its own address with the reason, the recipient and the subject. No answer, 429 or a 5xx keeps it
+  for later instead.
+- **A refused token (401)** keeps everything, sets nothing aside and tells nobody by mail: it says the
+  token is wrong, not the message. A `send` made then exits 1 with the broker's reason and is not held.
+  A 403 (a send limit, or a token acting for another machine's address) does refuse that one message,
+  and delivery uses the token of whoever delivers.
 
 ```bash
-agent-msg-bus outbox                 # what is held, and what was refused, with the reason
-agent-msg-bus outbox drop held-<key> # remove one of either
+agent-msg-bus outbox                 # what is held, refused or unreadable, with the reason
+agent-msg-bus outbox drop held-<key> # remove one; an unreadable file by its name
 ```
 
 The files are one JSON document per message in `outbox/` beside the client's config file, readable by

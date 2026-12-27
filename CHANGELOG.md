@@ -37,8 +37,10 @@ explicitly not part of it and can change in a patch.
   when the broker cannot be reached, and delivered in order when it is back, by the relay or by the
   next `send`. `send` then exits 0 and prints `held-<key>`; `send --no-hold` (or `AMB_NO_HOLD=1`,
   which `scripts/broker-roundtrip.sh` sets) keeps the old exit 1.
-  `agent-msg-bus outbox` lists what is held or was refused, and `outbox drop <id>` removes one.
-  Signed sends, timers, reminders and replacements are not held. The broker is unchanged.
+  A 502, 503 or 504 from a gateway counts as the broker not answering. A refused token (401) keeps
+  everything held and fails the send. `agent-msg-bus outbox` lists what is held, was refused or cannot
+  be read, and `outbox drop <id>` removes one. Signed sends, timers, reminders and replacements are
+  not held. The broker is unchanged.
 
 ### Changed
 

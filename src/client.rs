@@ -36,15 +36,16 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    /// No answer from the broker at all, as against an answer that says no. Only this is what
+    /// No answer from the broker itself, as against an answer that says no. Only this is what
     /// `crate::outbox` holds a message for.
     pub fn unreached(&self) -> bool {
         matches!(self, ClientError::Unreached(_)) || self.maybe_stored()
     }
 
-    /// No answer, but the broker may have had the request.
+    /// No answer, but the broker may have had the request. A 502, 503 or 504 is a gateway saying the
+    /// broker behind it is not answering; the broker never gives one of these to `/send` itself.
     pub fn maybe_stored(&self) -> bool {
-        matches!(self, ClientError::Lost(_) | ClientError::Timeout(_))
+        matches!(self, ClientError::Lost(_) | ClientError::Timeout(_) | ClientError::Status(502..=504, _))
     }
 }
 

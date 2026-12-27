@@ -17,7 +17,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,21 +28,23 @@ const TO: &str = "machine-a/reader";
 const TIMEOUT_MS: u64 = 2000;
 static N: AtomicU32 = AtomicU32::new(0);
 
-const NORMAL: u8 = 0;
+const NORMAL: u16 = 0;
 /// `/send` is carried out and the answer then never comes.
-const STORE_THEN_STALL: u8 = 1;
-/// `/send` answers 503 and stores nothing.
-const UNAVAILABLE: u8 = 2;
+const STORE_THEN_STALL: u16 = 1;
+/// `/send` is carried out and the answer is a gateway's 504.
+const STORE_THEN_504: u16 = 2;
+/// A mode that is an HTTP status: `/send` answers it and stores nothing.
+const UNAVAILABLE: u16 = 503;
 /// `/send`'s answer says nothing about the key, as from a broker that ignores keys.
-const NO_KEYS: u8 = 3;
+const NO_KEYS: u16 = 3;
 /// `/send` is carried out and the connection breaks in the middle of the answer.
-const STORE_THEN_CUT: u8 = 4;
+const STORE_THEN_CUT: u16 = 4;
 
 struct Rig {
     dir: PathBuf,
     home: PathBuf,
     state: AppState,
-    mode: Arc<AtomicU8>,
+    mode: Arc<AtomicU16>,
 }
 
 fn rig() -> Rig {
@@ -62,13 +64,17 @@ fn rig() -> Rig {
         hub: Arc::new(Hub::new()),
         auth: Arc::new(Auth::from_file(dir.join("tokens.json").to_str().unwrap()).unwrap()),
     };
-    Rig { dir, home, state, mode: Arc::new(AtomicU8::new(NORMAL)) }
+    Rig { dir, home, state, mode: Arc::new(AtomicU16::new(NORMAL)) }
 }
 
-async fn front(mode: Arc<AtomicU8>, req: Request, next: Next) -> Response {
+async fn front(mode: Arc<AtomicU16>, req: Request, next: Next) -> Response {
     let send = req.uri().path() == "/send";
     match mode.load(Ordering::SeqCst) {
-        UNAVAILABLE if send => (StatusCode::SERVICE_UNAVAILABLE, "down for a moment").into_response(),
+        s if send && s >= 400 => (StatusCode::from_u16(s).unwrap(), "from the front").into_response(),
+        STORE_THEN_504 if send => {
+            let _stored = next.run(req).await;
+            StatusCode::GATEWAY_TIMEOUT.into_response()
+        }
         STORE_THEN_STALL if send => {
             let _stored = next.run(req).await;
             std::future::pending().await
@@ -128,8 +134,12 @@ fn stalled() -> (u16, Arc<Mutex<Vec<Instant>>>) {
 }
 
 fn command(home: &Path, base: &str, args: &[&str]) -> Command {
+    command_as(home, base, TOKEN, args)
+}
+
+fn command_as(home: &Path, base: &str, token: &str, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_agent-msg-bus"));
-    c.args(["--url", base, "--token", TOKEN])
+    c.args(["--url", base, "--token", token])
         .args(args)
         .env("USERPROFILE", home)
         .env("HOME", home)
@@ -246,14 +256,82 @@ async fn a_send_that_works_leaves_no_outbox_behind() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_status_is_never_held() {
+async fn a_500_or_a_429_is_a_failure_and_is_not_held() {
     let r = rig();
     let base = serve(&r, free_port()).await;
-    r.mode.store(UNAVAILABLE, Ordering::SeqCst);
-    let o = send(&r, &base, "one", &[]).await;
-    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
-    assert!(err(&o).contains("503"), "{}", err(&o));
-    assert!(files(&outbox(&r)).is_empty());
+    for status in [500, 429] {
+        r.mode.store(status, Ordering::SeqCst);
+        let o = send(&r, &base, "one", &[]).await;
+        assert_eq!(o.status.code(), Some(1), "{status}: {}", err(&o));
+        assert!(err(&o).contains(&status.to_string()), "{}", err(&o));
+        assert!(files(&outbox(&r)).is_empty(), "{status}");
+    }
+}
+
+/// A front that says the broker behind it is not answering.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateways_502_503_or_504_is_held() {
+    let r = rig();
+    let base = serve(&r, free_port()).await;
+    for status in [502, 503, 504] {
+        r.mode.store(status, Ordering::SeqCst);
+        assert_held(&send(&r, &base, &status.to_string(), &[]).await);
+    }
+    r.mode.store(NORMAL, Ordering::SeqCst);
+    assert!(send(&r, &base, "after", &[]).await.status.success());
+    assert_eq!(subjects(&r, TO), ["502", "503", "504", "after"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_stored_before_the_gateway_gave_up_arrives_once() {
+    let r = rig();
+    let base = serve(&r, free_port()).await;
+    r.mode.store(STORE_THEN_504, Ordering::SeqCst);
+    assert_held(&send(&r, &base, "one", &[]).await);
+    r.mode.store(NORMAL, Ordering::SeqCst);
+    assert!(send(&r, &base, "two", &[]).await.status.success());
+    assert_eq!(subjects(&r, TO), ["one", "two"]);
+    assert!(files(&outbox(&r)).is_empty() && files(&outbox(&r).join("refused")).is_empty());
+}
+
+/// A 401 is about the token and not the message: nothing held is lost to it, and a new send says so
+/// instead of queueing behind for ever with exit 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_token_keeps_held_mail_and_fails_the_new_send() {
+    let r = rig();
+    let port = free_port();
+    assert_held(&send(&r, &url(port), "one", &[]).await);
+    let base = serve(&r, port).await;
+    let args = ["send", "--from", FROM, "--to", TO, "--subject", "two"];
+    let signed_or_timed = ["send", "--from", FROM, "--to", TO, "--subject", "three", "--no-hold"];
+    for args in [&args[..], &signed_or_timed[..]] {
+        let o = run(command_as(&r.home, &base, "not-the-token", args)).await;
+        assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+        assert_eq!(out(&o), "", "{}", err(&o));
+        assert!(err(&o).contains("HTTP 401"), "{}", err(&o));
+    }
+    assert_eq!(files(&outbox(&r)).len(), 1, "kept, and the new one not held");
+    assert!(files(&outbox(&r).join("refused")).is_empty());
+    assert!(subjects(&r, FROM).is_empty(), "no notice");
+    assert!(send(&r, &base, "four", &[]).await.status.success());
+    assert_eq!(subjects(&r, TO), ["one", "four"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_file_is_listed_and_can_be_dropped() {
+    let r = rig();
+    let port = free_port();
+    assert_held(&send(&r, &url(port), "good", &[]).await);
+    std::fs::write(outbox(&r).join("000-broken.json"), "{ not json").unwrap();
+    let base = serve(&r, port).await;
+    assert!(send(&r, &base, "new", &[]).await.status.success());
+    assert_eq!(subjects(&r, TO), ["good", "new"], "delivery goes past it");
+    let listed = out(&cli(&r, &base, &["outbox"]).await);
+    assert!(listed.contains("unreadable") && listed.contains("000-broken.json"), "{listed}");
+    assert!(listed.contains("key must be a string"), "the reason: {listed}");
+    let o = cli(&r, &base, &["outbox", "drop", "000-broken.json"]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&cli(&r, &base, &["outbox"]).await).contains("nothing held"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -490,6 +568,12 @@ async fn a_broker_that_ignores_keys_takes_plain_sends_and_is_not_resent_to_after
     // So may one whose answer was cut off.
     r.mode.store(STORE_THEN_CUT, Ordering::SeqCst);
     let o = send(&r, &base, "cut", &[]).await;
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("repeat key"), "{}", err(&o));
+    assert!(files(&outbox(&r)).is_empty());
+    // Or one a gateway gave up on.
+    r.mode.store(502, Ordering::SeqCst);
+    let o = send(&r, &base, "gateway", &[]).await;
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(err(&o).contains("repeat key"), "{}", err(&o));
     assert!(files(&outbox(&r)).is_empty());
