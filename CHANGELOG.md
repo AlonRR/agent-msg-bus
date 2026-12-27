@@ -47,6 +47,13 @@ explicitly not part of it and can change in a patch.
 - A plain `send` now always carries a repeat key, one it makes itself when given no `--key`, and the
   advice about an unregistered `--from` is printed after the send rather than before it.
 
+### Fixed
+
+- **Inbox mod 0.5.1: mail that arrives after an interrupted turn is no longer forgotten.** Claude Code
+  drops a plugin's prompt after an interrupt until the person sends input. The mod had already
+  recorded the message as woken for, so it never tried again. It now takes that record back and wakes
+  for what is still unread when the next turn ends. Nothing wakes the session before that.
+
 ## [0.5.7] — 2026-12-25
 
 ### Fixed

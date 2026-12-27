@@ -10,6 +10,11 @@ the session reads and acks it itself. Mail that arrives while the session's own 
 wakes nothing yet (0.3.1 on): when the turn ends the mod reads again and wakes only for what is
 still unread, so mail the turn read and acked does not start another turn.
 
+**After you interrupt a turn, nothing wakes the session until something else starts one** (0.5.1 on).
+Claude Code itself drops a plugin's prompt until you send input, and the mod does not push past that.
+The mail shows in the band, and the mod wakes for whatever is still unread when the next turn ends.
+Until 0.5.0 such mail counted as woken for and was never tried again.
+
 **A warm session is woken for any unread mail, `fyi` included** (0.4.0 on, option
 `wakeAllWithinMinutes`, 50 by default, 0 = off). Warm means the session's last turn ended less than
 that many minutes ago, so its prompt cache is still alive. A cold session, idle longer or with no
@@ -254,7 +259,7 @@ turned on. What Claude Code does, from its plugin documentation: auto-update is 
 `marketplace.json` has no field to turn it on; a user turns it on under **Marketplaces** in `/plugin`
 (or an administrator sets `"autoUpdate": true` on the marketplace's `extraKnownMarketplaces` entry in
 managed settings). A plugin's new copy is taken **only when its computed version changes**, and that
-version is the `version` in `plugin.json` (this mod's `0.5.0`), so **every change to the mod must
+version is the `version` in `plugin.json` (this mod's `0.5.1`), so **every change to the mod must
 bump `version` in `.claude-plugin/plugin.json`**, or machines keep their cached copy. Without
 auto-update, `claude plugin marketplace update agent-msg-bus` then
 `claude plugin update agent-msg-bus-inbox@agent-msg-bus` does it by hand.
@@ -278,6 +283,8 @@ CHANGELOG step 5), so a machine whose marketplace is on Gitea follows what was l
 ## What has been checked
 
 - `claude plugin validate`: passes.
+- `claude plugin test` (0.5.1): 130 tests, the 127 of 0.5.0 unchanged and 3 added for a wake dropped
+  after an interrupt.
 - `claude plugin test` (0.5.0): 127 tests, the 107 of 0.4.1 unchanged and 20 added for the held watch, the
   two counts and the repo-mail wake; 14 of the 20 fail on the 0.4.1 module (the 6 that pass there describe
   what stays: polling with a closed gate or a pin, `poll` mode, `watch` mode with a closed gate, own-mail

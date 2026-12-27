@@ -75,6 +75,8 @@ type State = {
   turn: string | undefined
   /** A wake was held for the running turn: read again once it ends. */
   held: boolean
+  /** The engine dropped a wake, as it does after a Stop: no more are sent until a turn starts. */
+  stopped: boolean
   /** How long after a turn ends the session counts as warm, in ms; 0 when the window is off. */
   warmMs: number
   /** A timer is set for the end of the 10 minutes an fyi is waiting out. */
@@ -558,6 +560,26 @@ async function freshMessages($: EngineInterface, s: State, open: Wire[], isWarm:
 }
 
 /**
+ * Sends the wake. The engine drops a plugin's prompt after the person interrupts, until they send
+ * input: their Stop stands, so the mod does not push past it. The messages were not woken for then,
+ * so their mark is taken back, and the end of the next turn reads again and wakes for what still waits.
+ * Resolves to whether the engine took it.
+ */
+async function submitWake($: EngineInterface, s: State, key: string, ids: string[], text: string): Promise<boolean> {
+  const sent = await $.prompt.submit({ text })
+  if (sent.drop === undefined) {
+    return true
+  }
+  // A turn that began meanwhile lifts the Stop by itself; its end reads again all the same.
+  s.stopped = s.turn === undefined
+  s.held = true
+  const dropped = new Set(ids)
+  const marked = await wokenIds($, key)
+  await $.store.set(key, marked.filter(id => !dropped.has(id)))
+  return false
+}
+
+/**
  * Starts a turn for the messages no session on this machine has woken for yet, as the header says:
  * a warm session for any kind, a cold one for `wakeKinds`, fyi at most once per 10 minutes and
  * never a "Re". `seen` is the unread mail looked at, and `isWhole` whether that was all of it: only
@@ -587,8 +609,8 @@ async function wake($: EngineInterface, s: State, addr: string, seen: Wire[], is
   if (fresh.length === 0 && after.length === before.length) {
     return
   }
-  // Marked before the prompt goes, whatever comes of it: a refused prompt retried every poll would
-  // be a turn on a clock.
+  // Marked before the prompt goes, so no other session on this inbox wakes for it too. Only a drop
+  // takes the mark back (submitWake), and it waits for a turn, never for the next poll.
   await quietly($.store.set(key, after))
   if (fresh.length === 0) {
     return
@@ -596,11 +618,15 @@ async function wake($: EngineInterface, s: State, addr: string, seen: Wire[], is
   if (fresh.some(isFyi)) {
     await quietly($.store.set(`fyiWake:${s.session}`, now))
   }
-  void quietly($.prompt.submit({ text: wakeText(addr, fresh, s.bin) }))
-  // Only a wake the window alone allowed is logged; a failure to log is no reason to hold the wake.
-  if (idleMs !== undefined && fresh.some(m => !inKinds(s, m))) {
-    await quietly(logWarmWake($, s, addr, fresh, idleMs, now))
-  }
+  void quietly(
+    (async () => {
+      const isTaken = await submitWake($, s, key, fresh.map(m => m.id), wakeText(addr, fresh, s.bin))
+      // Only a wake the window alone allowed is logged, and only one the engine took.
+      if (isTaken && idleMs !== undefined && fresh.some(m => !inKinds(s, m))) {
+        await logWarmWake($, s, addr, fresh, idleMs, now)
+      }
+    })(),
+  )
 }
 
 /** The waking messages behind what the band lists, read only when more is waiting than it shows. */
@@ -610,7 +636,8 @@ async function wakeOnce($: EngineInterface, s: State, inbox: Inbox, listed: bool
   // A prompt submitted mid-turn runs only after the turn, which may have read and acked the mail
   // by then. So nothing is marked or sent now: the turn's end reads again and wakes for what is
   // still waiting.
-  if (s.turn !== undefined) {
+  // After a dropped wake the same: the next turn's end is the first moment another can be taken.
+  if (s.turn !== undefined || s.stopped) {
     s.held = true
     return
   }
@@ -889,6 +916,7 @@ export const register: Register = (on, options) => {
     interactive: false,
     turn: undefined,
     held: false,
+    stopped: false,
     warmMs: warmWindowMs(options.wakeAllWithinMinutes),
     fyiTimer: false,
     repoWake: new Set(),
@@ -906,7 +934,10 @@ export const register: Register = (on, options) => {
   // The main loop's turns, so a wake found mid-turn waits for the end. A subagent's turn is not
   // the session's: it holds nothing. Every ending (answer, interruption, refusal, error) releases.
   on('turn.start', ($, e, next) => {
-    if (e.agentId === undefined) s.turn = e.turnId
+    if (e.agentId === undefined) {
+      s.turn = e.turnId
+      s.stopped = false
+    }
     return next(e)
   })
   on('turn.complete', async ($, e, next) => {

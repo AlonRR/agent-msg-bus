@@ -39,6 +39,10 @@ type World = {
   logs: string[]
   /** Every prompt the mod submitted to wake the session, and the origin each came under. */
   prompts: string[]
+  /** Why the engine drops a prompt instead of taking it, as while a Stop stands; empty when it takes them. */
+  drops: string
+  /** How many prompts it dropped. */
+  dropped: number
   origins: unknown[]
   /** The files the mod wrote through `$.fs`, by path; `fsFails` makes every `$.fs` call refuse. */
   files: Map<string, string>
@@ -81,6 +85,8 @@ function world(on: On, stored: Record<string, unknown> = {}, env: Record<string,
     toasts: [],
     logs: [],
     prompts: [],
+    drops: '',
+    dropped: 0,
     origins: [],
     files: new Map(),
     fsFails: false,
@@ -90,6 +96,10 @@ function world(on: On, stored: Record<string, unknown> = {}, env: Record<string,
   mock.env(on, { LOCALAPPDATA: 'C:\\L', ...env })
   mock.store(on, stored)
   on('prompt.submit', ($, e) => {
+    if (w.drops !== '') {
+      w.dropped++
+      return { drop: w.drops }
+    }
     w.prompts.push(e.text)
     w.origins.push(e.origin)
     return { text: e.text }
@@ -703,6 +713,62 @@ describe('waking the session when mail arrives', () => {
   const turnStart = ($: Engine, extra: { agentId?: string } = {}) => $.turn.start({ text: '', turnId: 'turn-1', ...extra })
   const turnEnd = ($: Engine, reason: 'answer' | 'aborted' | 'error' = 'answer', extra: { agentId?: string } = {}) =>
     $.turn.complete({ answer: '', durationMs: 1, isAborted: reason === 'aborted', turnId: 'turn-1', reason, ...extra })
+
+  // Seen 27 Dec 2026: the person interrupted a turn, a request came 18 minutes later, and the session
+  // was never woken for it. After a Stop the engine drops a plugin's prompt until the person sends
+  // input, and the mod had already recorded the message as woken for.
+  const STOPPED = 'the session was stopped and nobody has sent input since'
+
+  test('a wake dropped after an interrupt goes out once the next turn ends', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await turnStart($)
+    await turnEnd($, 'aborted')
+    w.drops = STOPPED
+    w.waiting = [request(1)]
+    await w.clock.advance(60_000)
+    expect(w.dropped).toBe(1)
+    w.drops = ''
+    await turnStart($)
+    await turnEnd($)
+    await w.clock.advance(0)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain(request(1).id)
+    await w.clock.advance(5 * 60_000)
+    expect(w.prompts.length).toBe(1)
+  })
+
+  test('a dropped wake is not tried again until a turn has run', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    w.drops = STOPPED
+    w.waiting = [request(1)]
+    await w.clock.advance(60_000)
+    w.waiting = [request(1), request(2)]
+    await w.clock.advance(10 * 60_000)
+    expect(w.dropped).toBe(1)
+    w.drops = ''
+    await turnStart($)
+    await turnEnd($)
+    await w.clock.advance(0)
+    expect(w.prompts.length).toBe(1)
+    expect(w.prompts[0]).toContain('2 request')
+    expect(w.prompts[0]).toContain(request(2).id)
+  })
+
+  test('a dropped wake whose mail is read in the next turn wakes nothing', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    w.drops = STOPPED
+    w.waiting = [request(1)]
+    await w.clock.advance(60_000)
+    w.drops = ''
+    await turnStart($)
+    w.waiting = []
+    await turnEnd($)
+    await w.clock.advance(5 * 60_000)
+    expect(w.prompts).toEqual([])
+  })
 
   test('mail found during a turn and acked in it wakes nothing when the turn ends', async ($, on) => {
     const w = world(on)
