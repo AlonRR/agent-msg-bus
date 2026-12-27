@@ -7,6 +7,7 @@ pub mod client;
 pub mod hook;
 pub mod identity;
 pub mod job;
+pub mod outbox;
 pub mod provenance;
 pub mod hub;
 pub mod relay;

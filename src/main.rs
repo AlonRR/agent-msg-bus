@@ -5,6 +5,7 @@
 //! same scripts, kept aligned only by whoever remembered to copy one to the other.
 
 use agent_msg_bus::client::Client;
+use agent_msg_bus::outbox::{self, Attempt, Draft, Outbox};
 use agent_msg_bus::identity::Recommend;
 use agent_msg_bus::hub::{Auth, Binding, Hub};
 use agent_msg_bus::server::{app, AppState};
@@ -44,6 +45,12 @@ struct Cli {
 
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum OutboxCmd {
+    /// Remove a held or refused message, by what `send` printed for it (`held-<key>`).
+    Drop { id: String },
 }
 
 #[derive(Subcommand)]
@@ -276,6 +283,10 @@ enum Cmd {
         /// --at/--in or --replaces.
         #[arg(long, value_name = "KEY", conflicts_with_all = ["at", "in_", "replaces"])]
         key: Option<String>,
+        /// Fail, with exit 1, when the broker cannot be reached, and save nothing. Without it a
+        /// plain send is then held on this machine: exit 0, `held-<key>` on stdout.
+        #[arg(long)]
+        no_hold: bool,
     },
     /// Take back a message its recipient has not acked, so it is never delivered.
     ///
@@ -440,6 +451,13 @@ enum Cmd {
         provisional_hours: i64,
         #[arg(long)]
         yes: bool,
+    },
+    /// Messages saved on this machine because the broker could not be reached, and any it refused
+    /// once it could. They go when the bus is back: the relay tries every 30 s, and so does the next
+    /// `send`.
+    Outbox {
+        #[command(subcommand)]
+        cmd: Option<OutboxCmd>,
     },
     /// Print the ws:// URL to hand to Monitor. Plain-http brokers only; for https, use `watch`.
     SubUrl { addr: String },
@@ -994,6 +1012,7 @@ fn real_main() {
             let (url, token, ca_file) = resolve_conn(&cli);
             relay(&listen, &url, &token, &ca_file)
         }
+        Cmd::Outbox { ref cmd } => outbox_command(cmd.as_ref()),
         Cmd::SessionStart => agent_msg_bus::hook::run(),
         Cmd::Watch { pending: true, ref machine, ref kinds, .. } => {
             let (url, token, ca_file) = resolve_conn(&cli);
@@ -1924,6 +1943,87 @@ fn read_body(body: &str, body_file: Option<&str>) -> String {
     }
 }
 
+/// The client a send and a held message's delivery use: `outbox::request_timeout`, and no signing
+/// key.
+fn send_client(url: &str, token: &str, ca_file: &str) -> Client {
+    Client::configured(url, token, outbox::request_timeout(), ca_file).unwrap_or_else(|e| fail(&e))
+}
+
+/// A plain send, saved in the outbox when the broker cannot be reached. Exit 0 then, so a script
+/// does not send it again with another key.
+///
+/// The `--from` advisory follows the send here rather than leading it, so a broker that is not
+/// answering costs one deadline and not two.
+fn send_holdable(outbox: &Outbox, c: &Client, d: &Draft, no_hold: bool) {
+    let advise = |c: &Client| {
+        let peers = c.peers(true).map_err(|e| e.to_string());
+        for line in agent_msg_bus::identity::advisory(&d.from, &agent_msg_bus::identity::classify(&d.from, &peers)) {
+            eprintln!("{line}");
+        }
+    };
+    match outbox.attempt(c, d) {
+        Attempt::Sent(v) => match agent_msg_bus::client::sent_id(&d.to, d.receipt, d.own_key, &v) {
+            Ok(id) => {
+                // The id alone goes to stdout, so `ID=$(... send ...)` keeps working.
+                println!("{id}");
+                // The confirmation goes to STDERR, which is what makes it a real safeguard
+                // rather than a documented one. docs/usage.md already told senders the output
+                // "names the recipient — the only signal that would catch a wrong address";
+                // it did not, because only the id was ever printed. Putting it on stderr means
+                // the overwhelmingly common idiom for capturing the id — redirecting stdout —
+                // cannot hide it, which is precisely when a stale `--to` used to slip through.
+                eprintln!("{}", send_confirmation(&id, &d.from, &d.to));
+                advise(c);
+            }
+            Err(e) => fail(&e.to_string()),
+        },
+        Attempt::Hold(why) if no_hold => fail(&format!("not sent, and not held (--no-hold): {why}")),
+        Attempt::Hold(why) => match outbox.hold(d) {
+            Ok(id) => {
+                println!("{id}");
+                eprintln!(
+                    "agent-msg-bus: saved, not delivered: {why}. {} -> {} is held on this machine and \
+                     will go when the bus is back (`agent-msg-bus outbox` lists it).",
+                    d.from, d.to
+                );
+            }
+            Err(e) => fail(&format!("not sent ({why}), and not saved either: {e}")),
+        },
+        Attempt::Fail(e) => {
+            // An answer that says no, from a broker that is there to ask.
+            if !e.unreached() {
+                advise(c);
+            }
+            fail(&e.to_string())
+        }
+    }
+}
+
+/// `outbox` and `outbox drop`: this machine's files, no broker.
+fn outbox_command(cmd: Option<&OutboxCmd>) {
+    if let Some(OutboxCmd::Drop { id }) = cmd {
+        match Outbox::drop_one(id) {
+            Ok(true) => println!("dropped {id}"),
+            Ok(false) => fail(&format!("nothing held or refused is called {id}")),
+            Err(e) => fail(&e),
+        }
+        return;
+    }
+    let (held, refused) = Outbox::list();
+    if held.is_empty() && refused.is_empty() {
+        println!("nothing held on this machine");
+    }
+    for (state, list) in [("held", held), ("refused", refused)] {
+        for (_, h) in list {
+            let d = h.draft;
+            println!("{state:7}  held-{}  written {}  {} -> {}  [{}]  {}", d.key, h.written, d.from, d.to, d.kind, d.subject);
+            if let Some(why) = h.refused {
+                println!("         {why}");
+            }
+        }
+    }
+}
+
 /// `--in`'s interval in seconds, or exit 2 naming the problem.
 fn interval_secs(s: &str) -> u64 {
     match agent_msg_bus::job::parse_interval(s) {
@@ -1991,8 +2091,43 @@ fn run_client(cli: &Cli) {
             .register(addr, session_id, machine, repo, cwd, *pid)
             .map(|_| println!("registered {addr}"))
             .map_err(Into::into),
-        Cmd::Send { from, to, kind, subject, body, body_file, reply_to, at, in_, replaces, receipt, key } => {
+        Cmd::Send { from, to, kind, subject, body, body_file, reply_to, at, in_, replaces, receipt, key, no_hold } => {
             let resolved = read_body(body, body_file.as_deref());
+            let outbox = Outbox::new(&url);
+            // Delivering uses no signing key: what is held was never signed.
+            let plain = send_client(&url, &token, &ca_file);
+            // Only a plain send is ever held. A timer is the broker's, a replacement depends on what
+            // the recipient has acked by then, and a signature needs a key that is not saved.
+            let holdable = at.is_none() && in_.is_none() && replaces.is_none() && cli.sign_key.is_none();
+            if holdable {
+                let d = Draft {
+                    from: from.clone(),
+                    to: to.clone(),
+                    kind: kind.clone(),
+                    subject: subject.clone(),
+                    body: resolved,
+                    reply_to: reply_to.clone(),
+                    receipt: *receipt,
+                    key: key.clone().unwrap_or_else(outbox::new_key),
+                    own_key: key.is_some(),
+                };
+                return send_holdable(&outbox, &plain, &d, *no_hold);
+            }
+            // Held mail goes first, and what cannot be held may not go round it.
+            let never = if cli.sign_key.is_some() {
+                "a signed send is never held, because the key that signs is not saved: send it again \
+                 when the bus is back"
+            } else {
+                "this kind of send is never held: send it again when the bus is back"
+            };
+            if let outbox::Drained::Down(why) = outbox.drain(&plain) {
+                eprintln!("agent-msg-bus: {why}; {never}");
+                std::process::exit(1);
+            }
+            if at.is_none() && in_.is_none() && outbox.waiting_from(from) {
+                eprintln!("agent-msg-bus: not sent: held mail from {from} is still waiting to go first; {never}");
+                std::process::exit(1);
+            }
             // Warn, never refuse: an unknown `--to` already only warns, three sessions are live on
             // this bus, and a send that starts rejecting mid-flight is a worse failure than the one
             // being fixed. The cost of a bad `--from` is not this message - it is every reply to it.
@@ -2025,17 +2160,15 @@ fn run_client(cli: &Cli) {
             }
             c.send_asking(from, to, kind, subject, &resolved, reply_to, *receipt, key.as_deref())
                 .map(|id| {
-                    // The id alone goes to stdout, so `ID=$(... send ...)` keeps working.
                     println!("{id}");
-                    // The confirmation goes to STDERR, which is what makes it a real safeguard
-                    // rather than a documented one. docs/usage.md already told senders the output
-                    // "names the recipient — the only signal that would catch a wrong address";
-                    // it did not, because only the id was ever printed. Putting it on stderr means
-                    // the overwhelmingly common idiom for capturing the id — redirecting stdout —
-                    // cannot hide it, which is precisely when a stale `--to` used to slip through.
                     eprintln!("{}", send_confirmation(&id, from, to));
                 })
-                .map_err(Into::into)
+                .map_err(|e| {
+                    if e.unreached() && cli.sign_key.is_some() {
+                        eprintln!("agent-msg-bus: {never}");
+                    }
+                    e.into()
+                })
         }
         Cmd::Withdraw { id, from } => c
             .withdraw(from, id)
@@ -2351,7 +2484,7 @@ fn run_client(cli: &Cli) {
             group_request(&c, *action, list, entry.as_deref(), reason, from.as_deref())
         }
         Cmd::Serve { .. } | Cmd::Group { .. } | Cmd::Key { .. } | Cmd::Relay { .. } | Cmd::SessionStart | Cmd::Whoami { .. } | Cmd::Job { .. }
-        | Cmd::Watch { .. } | Cmd::Update { .. } | Cmd::SelfUpdate { .. } => {
+        | Cmd::Watch { .. } | Cmd::Update { .. } | Cmd::SelfUpdate { .. } | Cmd::Outbox { .. } => {
             unreachable!("handled in main")
         }
     };

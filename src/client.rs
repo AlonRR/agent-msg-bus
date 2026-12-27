@@ -26,12 +26,23 @@ pub enum ClientError {
     /// No answer within the deadline. Kept apart from `Http` because a timed-out request may still
     /// have taken effect at the broker, which a refusal or a dead connection has not.
     Timeout(Duration),
+    /// The broker was not reached: no name, no connection, or the connection broke before the reply
+    /// was read. Kept apart from `Http`, which also carries answers this client cannot use.
+    Unreached(String),
+}
+
+impl ClientError {
+    /// No answer from the broker at all, as against an answer that says no. Only this is what
+    /// `crate::outbox` holds a message for.
+    pub fn unreached(&self) -> bool {
+        matches!(self, ClientError::Unreached(_) | ClientError::Timeout(_))
+    }
 }
 
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientError::Http(e) => write!(f, "{e}"),
+            ClientError::Http(e) | ClientError::Unreached(e) => write!(f, "{e}"),
             // The status and the server's own reason are both surfaced. A rejected token must never
             // look like an idle bus - that indistinguishability is what let the old system sit
             // broken for five days.
@@ -203,8 +214,11 @@ impl Client {
     ) -> Result<serde_json::Value, ClientError> {
         match r {
             Ok(r) => r.into_json().map_err(|e| {
+                use std::io::ErrorKind as K;
                 if is_timeout(&e) {
                     ClientError::Timeout(self.timeout)
+                } else if matches!(e.kind(), K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe) {
+                    ClientError::Unreached(e.to_string())
                 } else {
                     ClientError::Http(e.to_string())
                 }
@@ -216,7 +230,10 @@ impl Client {
                 if is_timeout(&t) {
                     Err(ClientError::Timeout(self.timeout))
                 } else {
-                    Err(ClientError::Http(crate::tls::with_hint(t.to_string())))
+                    use ureq::ErrorKind as K;
+                    let lost = matches!(t.kind(), K::Dns | K::ConnectionFailed | K::Io);
+                    let why = crate::tls::with_hint(t.to_string());
+                    Err(if lost { ClientError::Unreached(why) } else { ClientError::Http(why) })
                 }
             }
         }
@@ -293,6 +310,24 @@ impl Client {
         receipt: bool,
         key: Option<&str>,
     ) -> Result<String, ClientError> {
+        let v = self.send_reply(from, to, kind, subject, body, reply_to, receipt, key)?;
+        sent_id(to, receipt, key.is_some(), &v)
+    }
+
+    /// `/send`, signed when this client holds a key, and the broker's reply as it came: `sent_id`
+    /// reads it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_reply(
+        &self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        subject: &str,
+        body: &str,
+        reply_to: &str,
+        receipt: bool,
+        key: Option<&str>,
+    ) -> Result<serde_json::Value, ClientError> {
         let mut msg = serde_json::json!({
             "from": from, "to": to, "kind": kind,
             "subject": subject, "body": body, "reply_to": reply_to
@@ -318,24 +353,7 @@ impl Client {
                 ..Default::default()
             },
         );
-        let v = self.post("/send", msg)?;
-        group_ack(to, &v)?;
-        if key.is_some() && v.get("key").and_then(|x| x.as_bool()) != Some(true) {
-            return Err(ClientError::Http(format!(
-                "this broker does not support --key, so the message may have been stored without its \
-                 key (id {}): sending it again would store a second copy",
-                v.get("id").and_then(|x| x.as_str()).unwrap_or("not given")
-            )));
-        }
-        if receipt && v.get("receipt").and_then(|x| x.as_bool()) != Some(true) {
-            eprintln!("agent-msg-bus: this broker does not send receipts: none will arrive for this message");
-        }
-        // Surface the broker's explanation when nothing was pushed live, so `pushed_to: 0` stops
-        // being mistaken for a delivery failure.
-        if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
-            eprintln!("agent-msg-bus: {note}");
-        }
-        Ok(v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string())
+        self.post("/send", msg)
     }
 
     /// Take back message `id`, which `from` sent and its recipient has not acked. `Ok(true)` when it
@@ -752,6 +770,30 @@ fn unread_reply(v: &serde_json::Value) -> Result<(Vec<crate::store::Message>, us
         .map_err(|e| e.to_string())?;
     let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     Ok((msgs, total))
+}
+
+/// The id a `/send` reply gives, after checking that the broker did what was asked of it, with what
+/// it said printed. `own_key`: the key was the caller's (`--key`), so a broker that ignored it is an
+/// error. A key the outbox made itself is only a guard, and a broker without keys takes the message
+/// as it always did.
+pub fn sent_id(to: &str, receipt: bool, own_key: bool, v: &serde_json::Value) -> Result<String, ClientError> {
+    group_ack(to, v)?;
+    if own_key && v.get("key").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(ClientError::Http(format!(
+            "this broker does not support --key, so the message may have been stored without its \
+             key (id {}): sending it again would store a second copy",
+            v.get("id").and_then(|x| x.as_str()).unwrap_or("not given")
+        )));
+    }
+    if receipt && v.get("receipt").and_then(|x| x.as_bool()) != Some(true) {
+        eprintln!("agent-msg-bus: this broker does not send receipts: none will arrive for this message");
+    }
+    // Surface the broker's explanation when nothing was pushed live, so `pushed_to: 0` stops
+    // being mistaken for a delivery failure.
+    if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
+        eprintln!("agent-msg-bus: {note}");
+    }
+    Ok(v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string())
 }
 
 /// A broker that predates groups stores mail to `group/<name>` for nobody and answers as for any

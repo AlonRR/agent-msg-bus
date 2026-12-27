@@ -523,6 +523,50 @@ delivery, not participation.)
 
 ---
 
+## When the broker cannot be reached: the outbox
+
+A plain `send` that gets no answer from the broker (no connection, or nothing within the deadline) is
+saved on this machine and delivered when the broker is back. It exits 0 and prints `held-<key>` in
+place of a message id, and says on stderr that the message is saved and not delivered. It exits 0 so
+that a script does not send it again with a new key, which would post it twice. `--no-hold` fails
+with exit 1 instead and saves nothing. A broker that answers, whatever it answers, is never a reason
+to hold.
+
+The end and match messages of `job run` and `job watch` are held the same way, the end message after
+the 15 minutes of retries it gets anyway.
+
+**Never held**, and failing as before: a signed send (the key that signs is not saved, and it is
+never sent unsigned in its place), `--at` and `--in`, `remind`, `--replaces`, `withdraw`, `ack` and
+`group` requests.
+
+- **Who delivers.** The relay, every 30 s while anything is held, and any later `send` on the
+  machine, before its own message. A machine with no relay delivers on its next `send`. Held mail
+  goes to the broker it was written for and to no other.
+- **Order.** A new message never goes ahead of held mail from the same sender: it is held behind it.
+  A send that cannot be held (signed, `--replaces`, `--no-hold`) then fails instead.
+- **Not twice.** A held message carries a repeat key from the first attempt, so one that had reached
+  the broker before the answer was lost is not stored again. A broker that ignores repeat keys cannot
+  promise that: once a reply from it has shown it, a send that times out is not held and exits 1.
+- **The line added.** The held copy ends with a line saying when it was written and that it was held
+  because the bus was down, so an old request does not read as fresh. With your own `--key` nothing
+  is added: the content stays as you wrote it.
+- **If the broker refuses it** at delivery (anything but no answer, 429 or 5xx, which keep it for
+  later), the message is set aside and the sender gets an `fyi` from its own address with the reason,
+  the recipient and the subject. Delivery uses the token of whoever delivers, so a wrong or changed
+  token is such a refusal too.
+- **Behind a TLS front**, a broker that has stopped answering may show as the front's 502 or 504.
+  Those are answers, so `send` fails as before and holds nothing.
+
+```bash
+agent-msg-bus outbox                 # what is held, and what was refused, with the reason
+agent-msg-bus outbox drop held-<key> # remove one of either
+```
+
+The files are one JSON document per message in `outbox/` beside the client's config file, readable by
+the user alone on Unix. No token and no key is written there.
+
+---
+
 ## Long jobs that report back
 
 `job run` runs a command and tells a session, as bus mail of kind `job`, when the command ends and,

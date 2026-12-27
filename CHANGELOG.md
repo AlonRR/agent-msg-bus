@@ -31,6 +31,19 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+### Added
+
+- **A local outbox.** A plain `send`, and a job's end and match messages, are saved on the machine
+  when the broker cannot be reached, and delivered in order when it is back, by the relay or by the
+  next `send`. `send` then exits 0 and prints `held-<key>`; `send --no-hold` keeps the old exit 1.
+  `agent-msg-bus outbox` lists what is held or was refused, and `outbox drop <id>` removes one.
+  Signed sends, timers, reminders and replacements are not held. The broker is unchanged.
+
+### Changed
+
+- A plain `send` now always carries a repeat key, one it makes itself when given no `--key`, and the
+  advice about an unregistered `--from` is printed after the send rather than before it.
+
 ## [0.5.7] — 2026-12-25
 
 ### Fixed
