@@ -31,6 +31,8 @@ explicitly not part of it and can change in a patch.
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-28
+
 ### Added
 
 - **A local outbox.** A plain `send`, and a job's end and match messages, are saved on the machine
